@@ -5,6 +5,7 @@ Sensible defaults where safe; no default secrets.
 
 import os
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
 
@@ -17,7 +18,41 @@ load_dotenv()
 #   postgresql://postgres.[ref]:[PASSWORD]@aws-0-[region].pooler.supabase.com:6543/postgres
 #   (This is not the project URL https://xxx.supabase.co — that's for the JS client.)
 #   Use pooler port 6543 for short-lived connections; use with psycopg2 or asyncpg.
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+#   Supabase requires SSL: we add sslmode=require for pooler URLs if not already set.
+_raw_database_url = os.getenv("DATABASE_URL", "").strip().strip("'\"")
+if _raw_database_url:
+    _sep = "&" if "?" in _raw_database_url else "?"
+    if "pooler.supabase.com" in _raw_database_url and "sslmode=" not in _raw_database_url:
+        _raw_database_url = f"{_raw_database_url}{_sep}sslmode=require"
+DATABASE_URL = _raw_database_url
+
+
+def _parse_database_url(url: str) -> dict | None:
+    """Parse Postgres URI into kwargs for psycopg2.connect(). Handles passwords with =, &, ?."""
+    if not url:
+        return None
+    p = urlparse(url)
+    netloc = p.netloc
+    if "@" not in netloc:
+        return None
+    userinfo, _, hostport = netloc.rpartition("@")
+    user, _, password = userinfo.partition(":")
+    if not user or not hostport:
+        return None
+    host, _, port_str = hostport.rpartition(":")
+    port = int(port_str) if port_str.isdigit() else 5432
+    dbname = (p.path or "/postgres").lstrip("/") or "postgres"
+    kwargs: dict = {"host": host, "port": port, "user": user, "password": password, "dbname": dbname}
+    qs = parse_qs(p.query)
+    if "sslmode" in qs:
+        kwargs["sslmode"] = qs["sslmode"][0]
+    elif "pooler.supabase.com" in host and port == 6543:
+        kwargs["sslmode"] = "require"
+    return kwargs
+
+
+# Parsed connection kwargs for psycopg2 (avoids DSN parse errors when password contains =, &, ?).
+DATABASE_CONNECTION_KWARGS = _parse_database_url(DATABASE_URL) if DATABASE_URL else None
 
 DB_PATH = os.getenv("DATABASE_PATH", "verbiage.db")
 
@@ -46,3 +81,8 @@ GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 GOOGLE_REFRESH_TOKEN = os.getenv("GOOGLE_REFRESH_TOKEN", "")
 GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
+
+# Supabase Auth: verify JWTs and expose URL/anon key to frontend via GET /config
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
+SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "").strip()

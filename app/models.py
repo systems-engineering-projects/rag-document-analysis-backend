@@ -63,7 +63,11 @@ class DocumentSummary(BaseModel):
     doc_id: str = Field(..., description="Document id")
     title: str | None = Field(default=None, description="Title")
     source: str | None = Field(default=None, description="Source")
-    created_at: int = Field(..., description="Unix timestamp")
+    created_at: int = Field(..., description="Unix timestamp (ingest time)")
+    source_modified_at: int | None = Field(
+        default=None,
+        description="Unix seconds when source file was last modified, if known",
+    )
     num_chunks: int = Field(..., description="Number of chunks")
     snippet: str | None = Field(default=None, description="First ~250 chars of first chunk")
 
@@ -86,3 +90,28 @@ class IngestGoogleDriveResponse(BaseModel):
     skipped: int = Field(default=0, description="Number skipped (e.g. duplicate doc_id)")
     errors: list[str] = Field(default_factory=list, description="Error messages for failed docs")
     doc_ids: list[str] = Field(default_factory=list, description="doc_ids that were ingested")
+
+
+class DriveFileMeta(BaseModel):
+    """Metadata for a Google Doc (list only, no content)."""
+
+    id: str = Field(..., description="Drive file id")
+    name: str | None = Field(default=None, description="File name")
+    mimeType: str | None = Field(default=None, description="MIME type")
+    modifiedTime: str | None = Field(default=None, description="Last modified (RFC3339)")
+
+
+class DriveFileListResponse(BaseModel):
+    """Response from listing Drive files (metadata only)."""
+
+    files: list[DriveFileMeta] = Field(..., description="List of Google Docs metadata")
+
+
+class SimilarTitleMatch(BaseModel):
+    doc_id: str
+    title: str | None = None
+    score: float = Field(..., description="Similarity ratio 0..1")
+
+
+class SimilarTitlesResponse(BaseModel):
+    matches: list[SimilarTitleMatch] = Field(default_factory=list)

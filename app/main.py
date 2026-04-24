@@ -11,7 +11,7 @@ import logging
 import time
 from logging.handlers import RotatingFileHandler
 
-from fastapi import FastAPI, File, Request, UploadFile, HTTPException
+from fastapi import Depends, FastAPI, File, Form, Request, UploadFile, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 import psycopg2
@@ -27,6 +27,8 @@ from app.db import (
     insert_embedding,
     is_connection_error,
     list_documents,
+    list_doc_title_pairs,
+    NoPrepareConnection,
 )
 from app.models import (
     AskRequest,
@@ -34,6 +36,10 @@ from app.models import (
     ChunkingOptions,
     DocumentSummary,
     DocumentsListResponse,
+    SimilarTitleMatch,
+    SimilarTitlesResponse,
+    DriveFileListResponse,
+    DriveFileMeta,
     IngestGoogleDriveRequest,
     IngestGoogleDriveResponse,
     IngestRequest,
@@ -46,15 +52,20 @@ from app.job_store import JobStore
 from app.worker import worker_loop
 from app.retrieval import retrieve_top_k
 from app.errors import LLMRateLimitedError, LLMServiceError, LLMTimeoutError, LLMUpstreamTimeoutError
-from app.drive_client import list_and_export_docs, DriveClientError
+from app.drive_client import list_and_export_docs, list_docs_metadata, test_connection, DriveClientError
 from app.pdf_extract import extract_text_from_pdf, sanitize_doc_id_from_filename
+from app.auth import get_current_user
 from app.config import (
+    DATABASE_CONNECTION_KWARGS,
     DATABASE_URL,
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
     GOOGLE_REDIRECT_URI,
+    SUPABASE_ANON_KEY,
+    SUPABASE_URL,
 )
 from app import llm_client
+from app.similar_titles import find_similar_titles
 
 logging.basicConfig(
     level=logging.INFO,
@@ -73,21 +84,48 @@ logger.info("App log file: %s", _FILE_LOG)
 
 
 
+def _create_db_pool():
+    """Create Postgres connection pool. Supabase: SSL is added in config; use NoPrepare for transaction mode (6543)."""
+    # Use parsed connection kwargs when available (handles passwords with =, &, ? in DATABASE_URL).
+    if DATABASE_CONNECTION_KWARGS:
+        conn_kwargs = dict(DATABASE_CONNECTION_KWARGS)
+        if "pooler.supabase.com" in conn_kwargs.get("host", "") and conn_kwargs.get("port") == 6543:
+            conn_kwargs["connection_factory"] = NoPrepareConnection
+        return psycopg2_pool.ThreadedConnectionPool(1, 10, **conn_kwargs)
+    kwargs = {"minconn": 1, "maxconn": 10, "dsn": DATABASE_URL}
+    if "pooler.supabase.com" in DATABASE_URL and ":6543" in DATABASE_URL:
+        kwargs["connection_factory"] = NoPrepareConnection
+    return psycopg2_pool.ThreadedConnectionPool(**kwargs)
+
+
 @asynccontextmanager
 async def lifespan(app):
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL must be set for Postgres connection")
-    db_pool = psycopg2_pool.ThreadedConnectionPool(
-        minconn=1,
-        maxconn=10,
-        dsn=DATABASE_URL,
-    )
+    # Retry pool creation: Supabase free-tier projects pause after inactivity and may drop the first connection.
+    last_error = None
+    for attempt in range(1, 4):
+        try:
+            db_pool = _create_db_pool()
+            conn = db_pool.getconn()
+            try:
+                create_db(conn)
+            finally:
+                db_pool.putconn(conn)
+            break
+        except psycopg2.OperationalError as e:
+            last_error = e
+            logger.warning("Database connection attempt %s/3 failed: %s", attempt, e)
+            if attempt < 3:
+                await asyncio.sleep(2)
+    else:
+        raise RuntimeError(
+            "Could not connect to the database after 3 attempts. "
+            "If using Supabase: ensure the project is not paused (open the project in the dashboard), "
+            "DATABASE_URL uses the Postgres URI from Project Settings → Database, and the password is correct."
+        ) from last_error
+
     app.state.db_pool = db_pool
-    conn = db_pool.getconn()
-    try:
-        create_db(conn)
-    finally:
-        db_pool.putconn(conn)
 
     app.state.job_store = JobStore()
     job_store = app.state.job_store
@@ -160,6 +198,22 @@ def with_db_conn_retry_sync(request: Request, sync_fn):
             pool.putconn(conn)
 
 
+def _parse_source_modified_at(raw: str | None) -> int | None:
+    """Unix seconds from form string; accepts ms from clients that send File.lastModified raw."""
+    if raw is None:
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    try:
+        v = int(float(s))
+    except ValueError:
+        return None
+    if v > 1_000_000_000_000:
+        v //= 1000
+    return v
+
+
 async def ingest_text(
     conn,
     doc_id: str,
@@ -167,6 +221,8 @@ async def ingest_text(
     source: str | None,
     text: str,
     chunking_options: ChunkingOptions,
+    user_id: str | None = None,
+    source_modified_at: int | None = None,
 ) -> IngestResponse:
     """
     Shared ingest: chunk text, insert document + chunks, embed, insert embeddings, commit.
@@ -177,7 +233,15 @@ async def ingest_text(
         raise ValueError("doc_id already exists")
     opts = chunking_options
     chunks = chunk_text_chars(text, opts.chunk_size, opts.chunk_overlap)
-    insert_document(conn, doc_id, int(time.time()), title, source)
+    insert_document(
+        conn,
+        doc_id,
+        int(time.time()),
+        title,
+        source,
+        user_id=user_id,
+        source_modified_at=source_modified_at,
+    )
     for chunk in chunks:
         chunk_id = f"{doc_id}:{chunk.chunk_index}"
         insert_chunk(
@@ -203,8 +267,21 @@ async def ingest_text(
     )
 
 
+@app.get("/config")
+def get_config():
+    """Public: Supabase URL and anon key for frontend auth. No secrets."""
+    return {
+        "supabase_url": SUPABASE_URL or "",
+        "supabase_anon_key": SUPABASE_ANON_KEY or "",
+    }
+
+
 @app.post("/ingest", response_model=IngestResponse)
-async def ingest(request: Request, ingest_request: IngestRequest):
+async def ingest(
+    request: Request,
+    ingest_request: IngestRequest,
+    user_id: str = Depends(get_current_user),
+):
     async def do_ingest(conn):
         try:
             return await ingest_text(
@@ -214,6 +291,8 @@ async def ingest(request: Request, ingest_request: IngestRequest):
                 ingest_request.source,
                 ingest_request.text,
                 ingest_request.chunking_options,
+                user_id=user_id,
+                source_modified_at=None,
             )
         except ValueError as e:
             if "already exists" in str(e):
@@ -243,10 +322,13 @@ async def ingest_file(
     source: str | None = File(default=None),
     chunk_size: int = File(default=800),
     chunk_overlap: int = File(default=100),
+    source_modified_at: str | None = Form(default=None),
+    user_id: str = Depends(get_current_user),
 ):
     """
     Ingest a PDF file: extract text, then chunk, embed, and store (same as POST /ingest).
-    Multipart form: required 'file' (PDF), optional doc_id, title, source, chunk_size, chunk_overlap.
+    Multipart form: required 'file' (PDF), optional doc_id, title, source, chunk_size,
+    chunk_overlap, source_modified_at (Unix seconds or ms).
     """
     filename = file.filename or "document.pdf"
     if not any(filename.lower().endswith(ext) for ext in ALLOWED_PDF_EXTENSIONS):
@@ -281,6 +363,8 @@ async def ingest_file(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
+    resolved_source_modified_at = _parse_source_modified_at(source_modified_at)
+
     async def do_ingest_file(conn):
         try:
             return await ingest_text(
@@ -290,6 +374,8 @@ async def ingest_file(
                 resolved_source,
                 text,
                 opts,
+                user_id=user_id,
+                source_modified_at=resolved_source_modified_at,
             )
         except ValueError as e:
             if "already exists" in str(e):
@@ -304,8 +390,46 @@ async def ingest_file(
     return await with_db_conn_retry(request, do_ingest_file)
 
 
+@app.get("/drive/test")
+async def drive_test(user_id: str = Depends(get_current_user)):
+    """
+    Test Google Drive credentials. Returns { "ok": true } on success.
+    Requires authenticated user.
+    """
+    try:
+        test_connection()
+        return {"ok": True}
+    except DriveClientError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+
+
+@app.get("/drive/files", response_model=DriveFileListResponse)
+async def drive_files(
+    folder_id: str | None = None,
+    file_ids: str | None = None,
+    user_id: str = Depends(get_current_user),
+):
+    """
+    List Google Docs metadata (no export). Optional folder_id or comma-separated file_ids.
+    Requires authenticated user.
+    """
+    ids_list: list[str] | None = None
+    if file_ids:
+        ids_list = [x.strip() for x in file_ids.split(",") if x.strip()]
+    try:
+        raw = list_docs_metadata(folder_id=folder_id, file_ids=ids_list)
+        files = [DriveFileMeta(**f) for f in raw]
+        return DriveFileListResponse(files=files)
+    except DriveClientError as e:
+        raise HTTPException(status_code=503, detail=str(e)) from e
+
+
 @app.post("/ingest/google-drive", response_model=IngestGoogleDriveResponse)
-async def ingest_google_drive(request: Request, body: IngestGoogleDriveRequest):
+async def ingest_google_drive(
+    request: Request,
+    body: IngestGoogleDriveRequest,
+    user_id: str = Depends(get_current_user),
+):
     """
     Ingest Google Docs from Drive (read-only). List/export then run shared ingest per doc.
     Duplicate doc_id is skipped and counted; other errors are recorded and processing continues.
@@ -331,6 +455,8 @@ async def ingest_google_drive(request: Request, body: IngestGoogleDriveRequest):
                     doc.source,
                     doc.text,
                     default_opts,
+                    user_id=user_id,
+                    source_modified_at=doc.source_modified_at,
                 )
                 ingested += 1
                 doc_ids.append(doc.doc_id)
@@ -353,7 +479,11 @@ async def ingest_google_drive(request: Request, body: IngestGoogleDriveRequest):
 
 
 @app.post("/ask", response_model=AskResponse)
-async def ask(request: Request, ask_request: AskRequest):
+async def ask(
+    request: Request,
+    ask_request: AskRequest,
+    user_id: str = Depends(get_current_user),
+):
     async def do_ask(conn):
         rate_limiter = request.app.state.rate_limiter
         embedder = HttpEmbedder()
@@ -362,7 +492,9 @@ async def ask(request: Request, ask_request: AskRequest):
         logger.info("ask: embedding succeeded")
         query_vec = query_vectors[0]
 
-        top_chunks = retrieve_top_k(conn, query_vec, ask_request.top_k, ask_request.doc_id)
+        top_chunks = retrieve_top_k(
+            conn, query_vec, ask_request.top_k, ask_request.doc_id, user_id=None
+        )
 
         MAX_CONTEXT_CHARS = 8000
         context_parts = []
@@ -393,9 +525,12 @@ async def ask(request: Request, ask_request: AskRequest):
     return await with_db_conn_retry(request, do_ask)
 
 @app.get("/documents", response_model=DocumentsListResponse)
-def get_documents(request: Request):
+def get_documents(
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
     def do_list(conn):
-        rows = list_documents(conn)
+        rows = list_documents(conn, user_id=user_id)
         return DocumentsListResponse(
             documents=[
                 DocumentSummary(
@@ -403,6 +538,7 @@ def get_documents(request: Request):
                     title=r[1],
                     source=r[2],
                     created_at=r[3],
+                    source_modified_at=r[6],
                     num_chunks=r[4],
                     snippet=r[5],
                 )
@@ -411,6 +547,40 @@ def get_documents(request: Request):
         )
 
     return with_db_conn_retry_sync(request, do_list)
+
+
+@app.get("/documents/similar-titles", response_model=SimilarTitlesResponse)
+def get_similar_titles(
+    request: Request,
+    proposed: str,
+    limit: int = 5,
+    min_ratio: float = 0.82,
+    user_id: str = Depends(get_current_user),
+):
+    """Advisory fuzzy match of proposed name against this user's document titles."""
+    if not proposed.strip():
+        return SimilarTitlesResponse(matches=[])
+    if limit < 1 or limit > 20:
+        raise HTTPException(status_code=400, detail="limit must be between 1 and 20")
+    if min_ratio < 0.5 or min_ratio > 1.0:
+        raise HTTPException(status_code=400, detail="min_ratio must be between 0.5 and 1.0")
+
+    def do_similar(conn):
+        pairs = list_doc_title_pairs(conn, user_id)
+        raw = find_similar_titles(
+            proposed,
+            pairs,
+            min_ratio=min_ratio,
+            limit=limit,
+        )
+        return SimilarTitlesResponse(
+            matches=[
+                SimilarTitleMatch(doc_id=did, title=ttl, score=sc)
+                for did, ttl, sc in raw
+            ]
+        )
+
+    return with_db_conn_retry_sync(request, do_similar)
 
 
 @app.get("/health")
@@ -460,12 +630,15 @@ def _google_flow():
             "client_id": GOOGLE_CLIENT_ID,
             "client_secret": GOOGLE_CLIENT_SECRET,
             "redirect_uris": [GOOGLE_REDIRECT_URI],
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
         }
     }
     return Flow.from_client_config(
         client_config,
         scopes=["https://www.googleapis.com/auth/drive.readonly"],
         redirect_uri=GOOGLE_REDIRECT_URI,
+        autogenerate_code_verifier=False,
     )
 
 
@@ -500,7 +673,15 @@ async def auth_google_callback(request: Request):
     if not code:
         raise HTTPException(status_code=400, detail="Missing code in callback")
     if not state_cookie or state_cookie != state_query:
-        raise HTTPException(status_code=400, detail="Invalid or missing state")
+        logger.warning(
+            "OAuth state mismatch: cookie=%s, query=%s",
+            "present" if state_cookie else "missing",
+            state_query[:20] + "..." if state_query and len(state_query) > 20 else state_query,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid or missing state. Use the same host (localhost or 127.0.0.1) for the whole flow and avoid refreshing.",
+        )
     try:
         flow = _google_flow()
         flow._state = state_query
