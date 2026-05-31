@@ -77,12 +77,66 @@ LLM_MAX_ATTEMPTS = int(os.getenv("LLM_MAX_ATTEMPTS", 3))
 LLM_TOKEN_LIMIT = int(os.getenv("LLM_TOKEN_LIMIT", 10))
 LLM_RATE_LIMIT_SECONDS = int(os.getenv("LLM_RATE_LIMIT_SECONDS", 60))
 
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-GOOGLE_REFRESH_TOKEN = os.getenv("GOOGLE_REFRESH_TOKEN", "")
-GOOGLE_REDIRECT_URI = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
+# Health: /health/ready (DB); /health/deep (DB + embed; optional LLM via HEALTH_DEEP_CHECK_LLM)
+HEALTH_DEEP_TIMEOUT = int(os.getenv("HEALTH_DEEP_TIMEOUT", "5"))
+# Ingest background worker (Postgres job queue)
+INGEST_WORKER_ENABLED = os.getenv("INGEST_WORKER_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+
+HEALTH_DEEP_CHECK_LLM = os.getenv("HEALTH_DEEP_CHECK_LLM", "").lower() in ("1", "true", "yes")
+
+
+def _google_env(name: str, default: str = "") -> str:
+    """Strip whitespace and a single pair of outer quotes (common .env paste mistakes)."""
+    raw = os.getenv(name, default) or ""
+    v = raw.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1].strip()
+    return v
+
+
+GOOGLE_CLIENT_ID = _google_env("GOOGLE_CLIENT_ID")
+GOOGLE_CLIENT_SECRET = _google_env("GOOGLE_CLIENT_SECRET")
+GOOGLE_REFRESH_TOKEN = _google_env("GOOGLE_REFRESH_TOKEN")
+GOOGLE_REDIRECT_URI = _google_env(
+    "GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback"
+)
+GOOGLE_DRIVE_DEFAULT_FOLDER_ID = _google_env("GOOGLE_DRIVE_DEFAULT_FOLDER_ID")
+GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL = _google_env("GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL")
 
 # Supabase Auth: verify JWTs and expose URL/anon key to frontend via GET /config
+# SUPABASE_JWT_SECRET must be Project Settings → API → JWT Secret (the symmetric secret used
+# to verify access tokens). Do not use the anon key, service role key, or a secret from another project.
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
 SUPABASE_JWT_SECRET = os.getenv("SUPABASE_JWT_SECRET", "").strip()
+# Server-only: create users via Auth Admin API (never expose to the browser)
+SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+# Optional shared invite code; if set, matching code allows signup without an allowlist row
+SIGNUP_INVITE_CODE = os.getenv("SIGNUP_INVITE_CODE", "").strip()
+# Optional canonical browser origin for auth email links (password reset redirect). No trailing slash.
+PUBLIC_APP_URL = os.getenv("PUBLIC_APP_URL", "").strip().rstrip("/")
+
+# RAG relevance gate: /ask refuses (no LLM call, canary marker) when the best retrieved
+# chunk's cosine similarity to the query is below this. Cosine is the only signal that is
+# comparable across queries -- RRF (hybrid) and ts_rank (lexical) are rank/term-frequency
+# artifacts whose magnitude says nothing about absolute relevance -- so the gate always
+# evaluates the cosine component regardless of retrieval mode. Pure lexical lookups carry
+# no cosine and are exempt (a lexical hit already means the query terms matched).
+# 0.5 reliably refuses clearly off-corpus questions (cosine ~0.42 on the eval corpus) while
+# clearing every grounded gold question (lowest grounded cosine ~0.56). Borderline off-topic
+# queries that score just above the gate still depend on the model's own refusal.
+RAG_MIN_RELEVANCE_SCORE = float(os.getenv("RAG_MIN_RELEVANCE_SCORE", "0.5"))
+
+# Prometheus metrics: expose GET /metrics when METRICS_ENABLED; optional Bearer METRICS_TOKEN for scrape auth.
+def metrics_enabled() -> bool:
+    """True when METRICS_ENABLED env is set (read each time for tests)."""
+    return os.getenv("METRICS_ENABLED", "").lower() in ("1", "true", "yes")
+
+
+METRICS_ENABLED = metrics_enabled()
+METRICS_TOKEN = os.getenv("METRICS_TOKEN", "").strip()
+# When set (e.g. 0.35), increments rag_retrieval_low_quality_total when top-1 similarity is below this but chunks exist.
+_raw_sim_thresh = os.getenv("RAG_SIMILARITY_ALERT_THRESHOLD", "").strip()
+RAG_SIMILARITY_ALERT_THRESHOLD: float | None = (
+    float(_raw_sim_thresh) if _raw_sim_thresh else None
+)

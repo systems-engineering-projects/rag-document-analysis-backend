@@ -1,9 +1,12 @@
 """
 LLM client: async answer_with_context uses OpenAI when OPENAI_API_KEY is set,
 with optional fallback to Ollama; otherwise Ollama only.
+
+Streaming helpers yield text deltas for POST /ask/stream (SSE).
 """
 
 import asyncio
+import json
 import logging
 import random
 
@@ -19,17 +22,25 @@ from app.config import (
     OPENAI_API_KEY,
 )
 from app.errors import LLMRateLimitedError, LLMServiceError, LLMUpstreamTimeoutError
+from app.monitoring.metrics import record_upstream_fallback, record_upstream_timeout
 
 logger = logging.getLogger(__name__)
 
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 
 
-async def _answer_openai(prompt: str) -> str:
+async def _answer_openai(prompt: str, temperature: float | None = None) -> str:
     """Call OpenAI chat completions; return assistant content. Retries on rate limit/timeout."""
     last_exc: BaseException | None = None
     for attempt in range(LLM_MAX_ATTEMPTS):
         try:
+            payload = {
+                "model": LLM_OPENAI_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            }
+            if temperature is not None:
+                payload["temperature"] = temperature
             async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
                 resp = await client.post(
                     OPENAI_CHAT_URL,
@@ -37,11 +48,7 @@ async def _answer_openai(prompt: str) -> str:
                         "Content-Type": "application/json",
                         "Authorization": f"Bearer {OPENAI_API_KEY}",
                     },
-                    json={
-                        "model": LLM_OPENAI_MODEL,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "stream": False,
-                    },
+                    json=payload,
                 )
             if resp.status_code == 429:
                 retry_after = resp.headers.get("retry-after")
@@ -69,6 +76,7 @@ async def _answer_openai(prompt: str) -> str:
                 jitter = random.uniform(0, delay * 0.5)
                 await asyncio.sleep(delay + jitter)
             else:
+                record_upstream_timeout("llm_openai")
                 raise last_exc
             continue
         except (LLMRateLimitedError, LLMUpstreamTimeoutError) as e:
@@ -88,19 +96,22 @@ async def _answer_openai(prompt: str) -> str:
     raise RuntimeError("OpenAI LLM retries exhausted")
 
 
-async def _answer_ollama(prompt: str) -> str:
+async def _answer_ollama(prompt: str, temperature: float | None = None) -> str:
     """Call Ollama /api/chat; return assistant content. Retries on rate limit/timeout."""
     last_exc: BaseException | None = None
     for attempt in range(LLM_MAX_ATTEMPTS):
         try:
+            payload = {
+                "model": LLM_MODEL,
+                "messages": [{"role": "user", "content": prompt}],
+                "stream": False,
+            }
+            if temperature is not None:
+                payload["options"] = {"temperature": temperature}
             async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
                 resp = await client.post(
                     url=f"{LLM_BASE_URL.rstrip('/')}/api/chat",
-                    json={
-                        "model": LLM_MODEL,
-                        "messages": [{"role": "user", "content": prompt}],
-                        "stream": False,
-                    },
+                    json=payload,
                 )
             if resp.status_code == 429:
                 raise LLMRateLimitedError("LLM rate limited")
@@ -118,6 +129,7 @@ async def _answer_ollama(prompt: str) -> str:
                 jitter = random.uniform(0, delay * 0.5)
                 await asyncio.sleep(delay + jitter)
             else:
+                record_upstream_timeout("llm_ollama")
                 raise last_exc
             continue
         except (LLMRateLimitedError, LLMUpstreamTimeoutError) as e:
@@ -137,14 +149,92 @@ async def _answer_ollama(prompt: str) -> str:
     raise RuntimeError("LLM retries exhausted")
 
 
-async def answer_with_context(prompt: str) -> str:
-    """Use OpenAI when OPENAI_API_KEY is set, else Ollama. If OpenAI fails and LLM_FALLBACK_TO_LOCAL is set, use Ollama."""
+async def answer_with_context(prompt: str, temperature: float | None = None) -> str:
+    """Use OpenAI when OPENAI_API_KEY is set, else Ollama. If OpenAI fails and LLM_FALLBACK_TO_LOCAL is set, use Ollama.
+
+    temperature is optional and left unset (provider default) in production; the eval
+    harness pins it to 0 so the faithfulness gate scores a reproducible generation.
+    """
     if OPENAI_API_KEY:
         try:
-            return await _answer_openai(prompt)
+            return await _answer_openai(prompt, temperature=temperature)
         except Exception as e:
             if LLM_FALLBACK_TO_LOCAL:
                 logger.warning("OpenAI LLM failed, falling back to local: %s", e)
-                return await _answer_ollama(prompt)
+                record_upstream_fallback("llm")
+                return await _answer_ollama(prompt, temperature=temperature)
             raise
-    return await _answer_ollama(prompt)
+    return await _answer_ollama(prompt, temperature=temperature)
+
+
+async def _answer_openai_stream(prompt: str):
+    """Stream OpenAI chat completion content deltas."""
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {OPENAI_API_KEY}",
+    }
+    payload = {
+        "model": LLM_OPENAI_MODEL,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": True,
+    }
+    async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
+        async with client.stream(
+            "POST",
+            OPENAI_CHAT_URL,
+            headers=headers,
+            json=payload,
+        ) as resp:
+            if resp.status_code == 429:
+                raise LLMRateLimitedError("OpenAI rate limited")
+            if resp.status_code >= 400:
+                err_txt = await resp.aread()
+                snippet = err_txt[:200].decode(errors="replace") if err_txt else "(empty)"
+                raise LLMServiceError(
+                    f"OpenAI API error {resp.status_code}: {snippet}"
+                )
+            async for line in resp.aiter_lines():
+                line = line.strip()
+                if not line or not line.startswith("data:"):
+                    continue
+                data = line.removeprefix("data:").strip()
+                if data == "[DONE]":
+                    break
+                try:
+                    j = json.loads(data)
+                    choice = (j.get("choices") or [None])[0]
+                    if not choice:
+                        continue
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content") or ""
+                    if content:
+                        yield content
+                except json.JSONDecodeError:
+                    continue
+
+
+async def answer_with_context_stream(prompt: str):
+    """Async iterator of answer text deltas. OpenAI streamed; otherwise one chunk from non-stream APIs."""
+    if OPENAI_API_KEY:
+        try:
+            async for part in _answer_openai_stream(prompt):
+                yield part
+            return
+        except LLMRateLimitedError:
+            raise
+        except LLMUpstreamTimeoutError:
+            raise
+        except LLMServiceError:
+            raise
+        except Exception as e:
+            if LLM_FALLBACK_TO_LOCAL:
+                logger.warning("OpenAI streaming failed, falling back to local once: %s", e)
+                record_upstream_fallback("llm")
+                text = await _answer_ollama(prompt)
+                if text:
+                    yield text
+                return
+            raise
+    text = await _answer_ollama(prompt)
+    if text:
+        yield text

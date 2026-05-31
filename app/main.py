@@ -4,27 +4,36 @@ ask questions; retrieval uses embeddings + pgvector. LLM and embeddings via Open
 with optional fallback to Ollama; otherwise Ollama only.
 """
 from contextlib import asynccontextmanager
+import json
+import os
 from pathlib import Path
 
 import asyncio
 import logging
+import secrets
 import time
 from logging.handlers import RotatingFileHandler
 
+import httpx
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile, HTTPException
-from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse
+from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.cors import CORSMiddleware
 import psycopg2
 from psycopg2 import pool as psycopg2_pool
 
 from app.db import (
+    INGEST_JOB_KIND_GOOGLE_DRIVE,
     create_db,
-    delete_by_doc_id,
-    doc_exist,
+    create_ingest_batch,
+    delete_document as remove_document_from_db,
+    email_in_signup_allowlist,
+    get_document_full_text,
+    get_document_index_by_doc_ids,
+    get_ingest_batch,
+    get_ingest_batch_errors,
     get_valid_conn,
-    insert_chunk,
-    insert_document,
-    insert_embedding,
+    insert_ingest_jobs,
     is_connection_error,
     list_documents,
     list_doc_title_pairs,
@@ -33,6 +42,7 @@ from app.db import (
 from app.models import (
     AskRequest,
     AskResponse,
+    RetrievedChunk,
     ChunkingOptions,
     DocumentSummary,
     DocumentsListResponse,
@@ -40,32 +50,74 @@ from app.models import (
     SimilarTitlesResponse,
     DriveFileListResponse,
     DriveFileMeta,
+    DriveFileListSummary,
+    DriveFolderContext,
     IngestGoogleDriveRequest,
-    IngestGoogleDriveResponse,
     IngestRequest,
     IngestResponse,
+    ReindexRequest,
+    SignupRequest,
+    SignupResponse,
 )
 from app.rate_limit import TokenBucket
-from app.chunking import chunk_text_chars
+from app.indexing import index_document, reindex_document
 from app.embeddings import HttpEmbedder
-from app.job_store import JobStore
-from app.worker import worker_loop
-from app.retrieval import retrieve_top_k
+from app.ingest_core import ingest_new_document
+from app.ingest_jobs import IngestBatchEnqueueResponse, IngestBatchStatusResponse
+from app.ingest_worker import ingest_worker_loop
+from app.retrieval import (
+    FusedHit,
+    lexical_query_text,
+    resolve_auto_mode,
+    retrieve_top_k,
+    retrieve_top_k_hybrid,
+    retrieve_top_k_lexical,
+)
+from app.source_url import resolved_source_url
 from app.errors import LLMRateLimitedError, LLMServiceError, LLMTimeoutError, LLMUpstreamTimeoutError
-from app.drive_client import list_and_export_docs, list_docs_metadata, test_connection, DriveClientError
+from app.drive_client import (
+    list_docs_metadata_async,
+    test_connection,
+    DriveClientError,
+    compute_index_status,
+    _drive_modified_to_unix,
+    parse_drive_folder_id,
+    resolve_drive_folder_id,
+    build_drive_folder_context,
+)
 from app.pdf_extract import extract_text_from_pdf, sanitize_doc_id_from_filename
 from app.auth import get_current_user
+from app.health import build_deep_response, build_ready_response
 from app.config import (
     DATABASE_CONNECTION_KWARGS,
     DATABASE_URL,
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
+    GOOGLE_DRIVE_DEFAULT_FOLDER_ID,
+    GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL,
+    INGEST_WORKER_ENABLED,
     GOOGLE_REDIRECT_URI,
+    METRICS_ENABLED,
+    METRICS_TOKEN,
+    PUBLIC_APP_URL,
+    RAG_MIN_RELEVANCE_SCORE,
+    SIGNUP_INVITE_CODE,
     SUPABASE_ANON_KEY,
+    SUPABASE_SERVICE_ROLE_KEY,
     SUPABASE_URL,
 )
 from app import llm_client
-from app.similar_titles import find_similar_titles
+from app.similar_titles import find_similar_titles, select_newest_versions
+from app.monitoring.middleware import PrometheusMiddleware
+from app.monitoring.metrics import (
+    record_hybrid_scores,
+    record_lexical_scores,
+    record_no_context_response,
+    record_rag_phase_seconds,
+    record_retrieval_scores,
+    record_stream_retrieval_failed,
+)
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 logging.basicConfig(
     level=logging.INFO,
@@ -127,25 +179,42 @@ async def lifespan(app):
 
     app.state.db_pool = db_pool
 
-    app.state.job_store = JobStore()
-    job_store = app.state.job_store
     app.state.rate_limiter = TokenBucket()
-    rate_limiter = app.state.rate_limiter
-    task = asyncio.create_task(worker_loop(job_store, rate_limiter))
-    logger.info("Work Started")
+    ingest_task = None
+    if INGEST_WORKER_ENABLED:
+        ingest_task = asyncio.create_task(ingest_worker_loop(db_pool))
+        logger.info("Ingest worker started")
+    else:
+        logger.info("Ingest worker disabled")
 
     yield
 
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        pass
+    if ingest_task is not None:
+        ingest_task.cancel()
+        try:
+            await ingest_task
+        except asyncio.CancelledError:
+            pass
     db_pool.closeall()
     logger.info("Work has stopped")
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(title="TrueAI", lifespan=lifespan)
+
+
+_cors = os.getenv("CORS_ORIGINS", "").strip()
+if _cors:
+    origins = [o.strip() for o in _cors.split(",") if o.strip()]
+    logger.info("CORS enabled for origins: %s", origins)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+app.add_middleware(PrometheusMiddleware)
 
 
 async def with_db_conn_retry(request: Request, async_fn):
@@ -221,50 +290,38 @@ async def ingest_text(
     source: str | None,
     text: str,
     chunking_options: ChunkingOptions,
-    user_id: str | None = None,
     source_modified_at: int | None = None,
+    source_url: str | None = None,
+    source_filename: str | None = None,
 ) -> IngestResponse:
-    """
-    Shared ingest: chunk text, insert document + chunks, embed, insert embeddings, commit.
-    Raises ValueError('doc_id already exists') if doc_id is duplicate.
-    Rollback (delete_by_doc_id) on embedding failure.
-    """
-    if doc_exist(conn, doc_id):
-        raise ValueError("doc_id already exists")
-    opts = chunking_options
-    chunks = chunk_text_chars(text, opts.chunk_size, opts.chunk_overlap)
-    insert_document(
+    """Shared sync ingest wrapper; commits on success."""
+    result = await ingest_new_document(
         conn,
         doc_id,
-        int(time.time()),
         title,
         source,
-        user_id=user_id,
+        text,
+        chunking_options,
         source_modified_at=source_modified_at,
+        source_url=source_url,
+        source_filename=source_filename,
     )
-    for chunk in chunks:
-        chunk_id = f"{doc_id}:{chunk.chunk_index}"
-        insert_chunk(
-            conn, chunk_id, doc_id, chunk.chunk_index, chunk.content,
-            chunk.start_offset, chunk.end_offset,
-        )
-    embedder = HttpEmbedder()
-    try:
-        vectors = await embedder.embed_many([c.content for c in chunks])
-    except Exception as e:
-        delete_by_doc_id(conn, doc_id)
-        logger.exception("embedding failed", exc_info=e)
-        raise
-    for chunk, vector in zip(chunks, vectors):
-        chunk_id = f"{doc_id}:{chunk.chunk_index}"
-        insert_embedding(conn, chunk_id, embedder.model, vector, embedder.dim)
     conn.commit()
-    return IngestResponse(
-        doc_id=doc_id,
-        num_chunks=len(chunks),
-        embedding_model=embedder.model,
-        dim=embedder.dim,
-    )
+    return result
+
+
+_SIGNUP_FORBIDDEN = "Sign up is not allowed for this email or invite code."
+
+
+def _invite_code_matches(provided: str | None, expected: str) -> bool:
+    clean = (provided or "").strip()
+    if not clean:
+        return False
+    exp = expected.encode("utf-8")
+    got = clean.encode("utf-8")
+    if len(got) != len(exp):
+        return False
+    return secrets.compare_digest(got, exp)
 
 
 @app.get("/config")
@@ -273,7 +330,91 @@ def get_config():
     return {
         "supabase_url": SUPABASE_URL or "",
         "supabase_anon_key": SUPABASE_ANON_KEY or "",
+        "signup_invite_enabled": bool(SIGNUP_INVITE_CODE),
+        "public_app_url": PUBLIC_APP_URL or "",
+        "google_drive_default_folder_id": parse_drive_folder_id(GOOGLE_DRIVE_DEFAULT_FOLDER_ID) or "",
+        "google_drive_default_folder_label": GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL or "",
     }
+
+
+@app.post("/auth/signup", response_model=SignupResponse)
+def auth_signup(request: Request, body: SignupRequest):
+    if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail="Sign up is not configured on the server",
+        )
+    email = body.email.strip().lower()
+    if "@" not in email or email.startswith("@"):
+        raise HTTPException(status_code=400, detail="Invalid email")
+
+    invite_ok = bool(SIGNUP_INVITE_CODE) and _invite_code_matches(
+        body.invite_code,
+        SIGNUP_INVITE_CODE,
+    )
+
+    def allowed(conn):
+        if invite_ok:
+            return True
+        return email_in_signup_allowlist(conn, email)
+
+    if not with_db_conn_retry_sync(request, allowed):
+        raise HTTPException(status_code=403, detail=_SIGNUP_FORBIDDEN)
+
+    url = f"{SUPABASE_URL}/auth/v1/admin/users"
+    headers = {
+        "apikey": SUPABASE_SERVICE_ROLE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_ROLE_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "email": email,
+        "password": body.password,
+        "email_confirm": True,
+    }
+    try:
+        resp = httpx.post(url, json=payload, headers=headers, timeout=30.0)
+    except httpx.RequestError as e:
+        logger.warning("auth signup admin request failed: %s", e)
+        raise HTTPException(
+            status_code=502,
+            detail="Could not complete sign up. Try again later.",
+        ) from e
+
+    if resp.status_code in (200, 201):
+        return SignupResponse()
+
+    try:
+        data = resp.json()
+        msg = (
+            data.get("msg")
+            or data.get("message")
+            or data.get("error_description")
+            or str(data.get("error", ""))
+        )
+    except Exception:
+        msg = resp.text or ""
+    msg_lower = msg.lower()
+    if (
+        resp.status_code == 409
+        or resp.status_code == 422
+        or "already" in msg_lower
+        or "registered" in msg_lower
+        or "exists" in msg_lower
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email may already exist. Try signing in.",
+        )
+    logger.warning(
+        "auth signup admin error: status=%s body=%s",
+        resp.status_code,
+        (resp.text or "")[:500],
+    )
+    raise HTTPException(
+        status_code=502,
+        detail="Could not complete sign up. Try again later.",
+    )
 
 
 @app.post("/ingest", response_model=IngestResponse)
@@ -291,8 +432,8 @@ async def ingest(
                 ingest_request.source,
                 ingest_request.text,
                 ingest_request.chunking_options,
-                user_id=user_id,
-                source_modified_at=None,
+                source_url=ingest_request.source_url,
+                source_filename=ingest_request.source_filename,
             )
         except ValueError as e:
             if "already exists" in str(e):
@@ -307,7 +448,7 @@ async def ingest(
     return await with_db_conn_retry(request, do_ingest)
 
 
-MAX_UPLOAD_PDF_BYTES = 50 * 1024 * 1024  # 50 MB
+MAX_UPLOAD_PDF_BYTES = 100 * 1024 * 1024  # 100 MB
 # Browsers often send PDFs as application/octet-stream; allow when filename is .pdf
 ALLOWED_PDF_CONTENT_TYPES = {"application/pdf", "application/octet-stream"}
 ALLOWED_PDF_EXTENSIONS = {".pdf"}
@@ -320,14 +461,15 @@ async def ingest_file(
     doc_id: str | None = File(default=None),
     title: str | None = File(default=None),
     source: str | None = File(default=None),
-    chunk_size: int = File(default=800),
-    chunk_overlap: int = File(default=100),
+    chunk_size: int = File(default=1200),
+    chunk_overlap: int = File(default=150),
     source_modified_at: str | None = Form(default=None),
+    source_url: str | None = Form(default=None),
     user_id: str = Depends(get_current_user),
 ):
     """
     Ingest a PDF file: extract text, then chunk, embed, and store (same as POST /ingest).
-    Multipart form: required 'file' (PDF), optional doc_id, title, source, chunk_size,
+    Multipart form: required 'file' (PDF), optional doc_id, title, source, source_url, chunk_size,
     chunk_overlap, source_modified_at (Unix seconds or ms).
     """
     filename = file.filename or "document.pdf"
@@ -364,6 +506,7 @@ async def ingest_file(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     resolved_source_modified_at = _parse_source_modified_at(source_modified_at)
+    resolved_source_url = source_url.strip() if source_url and source_url.strip() else None
 
     async def do_ingest_file(conn):
         try:
@@ -374,8 +517,9 @@ async def ingest_file(
                 resolved_source,
                 text,
                 opts,
-                user_id=user_id,
                 source_modified_at=resolved_source_modified_at,
+                source_url=resolved_source_url,
+                source_filename=filename,
             )
         except ValueError as e:
             if "already exists" in str(e):
@@ -397,85 +541,355 @@ async def drive_test(user_id: str = Depends(get_current_user)):
     Requires authenticated user.
     """
     try:
-        test_connection()
+        await asyncio.to_thread(test_connection)
         return {"ok": True}
     except DriveClientError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
 
 
-@app.get("/drive/files", response_model=DriveFileListResponse)
-async def drive_files(
+def _build_drive_file_list(
+    raw: list[dict],
+    index_by_id: dict[str, tuple[int | None, int]],
+    folder: DriveFolderContext | None = None,
+) -> DriveFileListResponse:
+    """Attach index_status to Drive metadata using documents table lookup."""
+    files: list[DriveFileMeta] = []
+    indexed = not_indexed = stale = 0
+    for f in raw:
+        fid = f["id"]
+        meta = index_by_id.get(fid)
+        drive_ts = _drive_modified_to_unix(f.get("modifiedTime"))
+        if meta:
+            source_modified_at, num_chunks = meta
+            status = compute_index_status(True, drive_ts, source_modified_at)
+        else:
+            status = compute_index_status(False, drive_ts, None)
+            num_chunks = None
+        if status == "indexed":
+            indexed += 1
+        elif status == "stale":
+            stale += 1
+        else:
+            not_indexed += 1
+        files.append(
+            DriveFileMeta(
+                id=fid,
+                name=f.get("name"),
+                mimeType=f.get("mimeType"),
+                modifiedTime=f.get("modifiedTime"),
+                index_status=status,
+                num_chunks=num_chunks if meta else None,
+            )
+        )
+    return DriveFileListResponse(
+        files=files,
+        summary=DriveFileListSummary(
+            total=len(files),
+            indexed=indexed,
+            not_indexed=not_indexed,
+            stale=stale,
+        ),
+        folder=folder,
+    )
+
+
+@app.get("/drive/folder", response_model=DriveFolderContext)
+async def drive_folder(
     folder_id: str | None = None,
-    file_ids: str | None = None,
     user_id: str = Depends(get_current_user),
 ):
     """
-    List Google Docs metadata (no export). Optional folder_id or comma-separated file_ids.
+    Resolve folder location for Drive UI (name/path or team inbox label).
     Requires authenticated user.
     """
+    resolved = resolve_drive_folder_id(folder_id)
+    if not resolved:
+        raise HTTPException(
+            status_code=400,
+            detail="No folder_id provided and no default inbox configured",
+        )
+    ctx = await asyncio.to_thread(build_drive_folder_context, resolved)
+    if not ctx:
+        raise HTTPException(status_code=404, detail="Folder not found")
+    return DriveFolderContext(**ctx)
+
+
+@app.get("/drive/files", response_model=DriveFileListResponse)
+async def drive_files(
+    request: Request,
+    folder_id: str | None = None,
+    file_ids: str | None = None,
+    collapse_versions: bool = True,
+    user_id: str = Depends(get_current_user),
+):
+    """
+    List ingestable Drive files (Google Docs, PDF, DOCX). Optional folder_id or file_ids.
+    When listing a folder, collapse_versions (default true) shows only the newest
+    version per report name. Requires authenticated user.
+    """
     ids_list: list[str] | None = None
+    folder_ctx: DriveFolderContext | None = None
+    folder_task: asyncio.Task | None = None
     if file_ids:
         ids_list = [x.strip() for x in file_ids.split(",") if x.strip()]
+    else:
+        folder_id = resolve_drive_folder_id(folder_id)
+        if folder_id:
+            # Resolve the folder breadcrumb concurrently with the file listing.
+            folder_task = asyncio.create_task(
+                asyncio.to_thread(build_drive_folder_context, folder_id)
+            )
     try:
-        raw = list_docs_metadata(folder_id=folder_id, file_ids=ids_list)
-        files = [DriveFileMeta(**f) for f in raw]
-        return DriveFileListResponse(files=files)
+        raw = await list_docs_metadata_async(folder_id=folder_id, file_ids=ids_list)
     except DriveClientError as e:
+        if folder_task is not None:
+            folder_task.cancel()
         raise HTTPException(status_code=503, detail=str(e)) from e
 
+    if folder_task is not None:
+        built = await folder_task
+        if built:
+            folder_ctx = DriveFolderContext(**built)
 
-@app.post("/ingest/google-drive", response_model=IngestGoogleDriveResponse)
+    if collapse_versions and not ids_list:
+        raw = select_newest_versions(raw)
+
+    async def enrich(conn):
+        def _run():
+            doc_ids = [f["id"] for f in raw]
+            index_by_id = get_document_index_by_doc_ids(conn, doc_ids)
+            return _build_drive_file_list(raw, index_by_id, folder=folder_ctx)
+
+        return await asyncio.to_thread(_run)
+
+    return await with_db_conn_retry(request, enrich)
+
+
+@app.post(
+    "/ingest/google-drive",
+    response_model=IngestBatchEnqueueResponse,
+    status_code=202,
+)
 async def ingest_google_drive(
     request: Request,
     body: IngestGoogleDriveRequest,
     user_id: str = Depends(get_current_user),
 ):
     """
-    Ingest Google Docs from Drive (read-only). List/export then run shared ingest per doc.
-    Duplicate doc_id is skipped and counted; other errors are recorded and processing continues.
+    Enqueue ingestable Drive files for background ingest (metadata list only).
+    Poll GET /ingest/batches/{batch_id} for progress. Stale docs are re-indexed in the worker.
     """
     try:
-        docs = list_and_export_docs(folder_id=body.folder_id, file_ids=body.file_ids)
+        folder_id = body.folder_id
+        if not body.file_ids:
+            folder_id = resolve_drive_folder_id(folder_id)
+        raw = await list_docs_metadata_async(folder_id=folder_id, file_ids=body.file_ids)
     except DriveClientError as e:
         raise HTTPException(status_code=503, detail=str(e)) from e
-    default_opts = ChunkingOptions()
-    ingested = 0
-    skipped = 0
-    errors: list[str] = []
-    doc_ids: list[str] = []
 
-    async def do_google_drive_ingest(conn):
-        nonlocal ingested, skipped, errors, doc_ids
-        for doc in docs:
-            try:
-                await ingest_text(
-                    conn,
-                    doc.doc_id,
-                    doc.title,
-                    doc.source,
-                    doc.text,
-                    default_opts,
-                    user_id=user_id,
-                    source_modified_at=doc.source_modified_at,
-                )
-                ingested += 1
-                doc_ids.append(doc.doc_id)
-            except ValueError as e:
-                if "already exists" in str(e):
-                    skipped += 1
-                else:
-                    errors.append(f"{doc.doc_id} ({doc.title}): {e}")
-            except Exception as e:
-                errors.append(f"{doc.doc_id} ({doc.title}): {e}")
-                logger.warning("Ingest failed for %s: %s", doc.doc_id, e)
-        return IngestGoogleDriveResponse(
-            ingested=ingested,
-            skipped=skipped,
-            errors=errors,
-            doc_ids=doc_ids,
+    if body.collapse_versions and not body.file_ids:
+        raw = select_newest_versions(raw)
+
+    if not raw:
+        raise HTTPException(status_code=400, detail="No ingestable files found in Drive")
+
+    jobs_to_insert: list[tuple[str, str, dict]] = []
+    for f in raw:
+        fid = f["id"]
+        drive_ts = _drive_modified_to_unix(f.get("modifiedTime"))
+        jobs_to_insert.append(
+            (
+                fid,
+                INGEST_JOB_KIND_GOOGLE_DRIVE,
+                {
+                    "drive_file_id": fid,
+                    "title": f.get("name"),
+                    "drive_modified_unix": drive_ts,
+                },
+            )
         )
 
-    return await with_db_conn_retry(request, do_google_drive_ingest)
+    async def do_enqueue(conn):
+        def _run():
+            batch_id = create_ingest_batch(
+                conn, INGEST_JOB_KIND_GOOGLE_DRIVE, len(jobs_to_insert)
+            )
+            job_ids = insert_ingest_jobs(conn, batch_id, jobs_to_insert)
+            conn.commit()
+            return IngestBatchEnqueueResponse(
+                batch_id=batch_id,
+                total=len(jobs_to_insert),
+                job_ids=job_ids,
+            )
+
+        return await asyncio.to_thread(_run)
+
+    return await with_db_conn_retry(request, do_enqueue)
+
+
+@app.get("/ingest/batches/{batch_id}", response_model=IngestBatchStatusResponse)
+async def get_ingest_batch_status(
+    request: Request,
+    batch_id: str,
+    user_id: str = Depends(get_current_user),
+):
+    """Poll ingest batch progress (pending/running/succeeded/failed/skipped counts)."""
+
+    async def do_get(conn):
+        batch = get_ingest_batch(conn, batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail="Batch not found")
+        errors = get_ingest_batch_errors(conn, batch_id)
+        return IngestBatchStatusResponse(
+            batch_id=batch["id"],
+            kind=batch["kind"],
+            status=batch["status"],
+            total=batch["total"],
+            pending=batch["pending"],
+            running=batch["running"],
+            succeeded=batch["succeeded"],
+            failed=batch["failed"],
+            skipped=batch["skipped"],
+            errors=errors,
+            created_at=batch["created_at"],
+            updated_at=batch["updated_at"],
+        )
+
+    return await with_db_conn_retry(request, do_get)
+
+
+def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> str | None:
+    """Build LLM user prompt from retrieved chunks. None when there are no chunks."""
+    MAX_CONTEXT_CHARS = 8000
+    if not top_chunks:
+        return None
+    context_parts = []
+    total_len = 0
+    for c in top_chunks:
+        title = (c.document_title or "").strip() or c.doc_id
+        link = (c.source_url or "").strip()
+        link_line = f"Link: {link}\n" if link else ""
+        block = (
+            f"[doc_id={c.doc_id} title={title!r} chunk_id={c.chunk_id}]\n"
+            f"{link_line}{c.content_snippet}\n"
+        )
+        if total_len + len(block) > MAX_CONTEXT_CHARS:
+            break
+        context_parts.append(block)
+        total_len += len(block)
+
+    context_str = "\n".join(context_parts) if context_parts else "(No relevant context found.)"
+    return (
+        "Answer using only the context below. If the context doesn't contain enough information, say so.\n\n"
+        "Context:\n" + context_str + "\n\n"
+        "Question: " + question
+    )
+
+
+def _relevance_gate_blocks(cosine_scores: list[float]) -> bool:
+    """Whether the retrieval is too weak to attempt generation.
+
+    Cosine is the only signal comparable across queries (RRF/ts_rank encode rank, not
+    absolute relevance), so callers pass the cosine component of whatever mode ran and
+    we block when the best cosine is below RAG_MIN_RELEVANCE_SCORE. An empty list means
+    no cosine signal was available (e.g. a pure lexical lookup) -> never block on it.
+    """
+    if not cosine_scores:
+        return False
+    return max(cosine_scores) < RAG_MIN_RELEVANCE_SCORE
+
+
+def _retrieve_for_ask(
+    conn,
+    ask_request: AskRequest,
+    query_vec: list[float],
+    embedding_model: str | None,
+    rag_endpoint: str,
+) -> list[RetrievedChunk]:
+    """Retrieve chunks per ask_request.retrieval_mode and record mode-appropriate metrics.
+
+    Shared by /ask and /ask/stream so the two paths can't drift. Returns the
+    RetrievedChunks used to build the prompt; for hybrid the .score is the RRF score
+    while the cosine/ts_rank components are reported to their own metrics.
+
+    Applies a shared cosine relevance gate (_relevance_gate_blocks): when the best
+    cosine similarity is below RAG_MIN_RELEVANCE_SCORE the result is dropped to [], so
+    the existing zero-chunk path in _ask_prompt_from_chunks turns it into a refusal.
+    Pure lexical lookups have no cosine and are never gated.
+    """
+    def _hybrid() -> list[RetrievedChunk]:
+        fused: list[FusedHit] = retrieve_top_k_hybrid(
+            conn,
+            query_vec,
+            ask_request.question,
+            ask_request.top_k,
+            ask_request.doc_id,
+            embedding_model=embedding_model,
+        )
+        cosine_scores = [h.cosine_score for h in fused if h.cosine_score is not None]
+        record_hybrid_scores(
+            rag_endpoint,
+            cosine_scores,
+            [h.lexical_score for h in fused if h.lexical_score is not None],
+            [h.rrf_score for h in fused],
+        )
+        if _relevance_gate_blocks(cosine_scores):
+            return []
+        return [h.chunk for h in fused]
+
+    mode = ask_request.retrieval_mode
+    auto_routed = mode == "auto"
+    if auto_routed:
+        mode = resolve_auto_mode(ask_request.question)
+
+    if mode == "hybrid":
+        return _hybrid()
+    if mode == "lexical":
+        top_chunks = retrieve_top_k_lexical(
+            conn,
+            lexical_query_text(ask_request.question),
+            ask_request.top_k,
+            ask_request.doc_id,
+        )
+        # auto must never do worse than the hybrid default: if the adaptive lexical
+        # route finds nothing (e.g. a verbose query whose terms AND to no match),
+        # fall back to hybrid. An explicitly requested lexical mode is left as-is.
+        if not top_chunks and auto_routed:
+            return _hybrid()
+        record_lexical_scores(rag_endpoint, [c.score for c in top_chunks])
+        return top_chunks
+    top_chunks = retrieve_top_k(
+        conn,
+        query_vec,
+        ask_request.top_k,
+        ask_request.doc_id,
+        embedding_model=embedding_model,
+    )
+    record_retrieval_scores(rag_endpoint, [c.score for c in top_chunks])
+    if _relevance_gate_blocks([c.score for c in top_chunks]):
+        return []
+    return top_chunks
+
+
+def _sources_payload_for_sse(top_chunks: list[RetrievedChunk]) -> list[dict]:
+    payload = []
+    for c in top_chunks:
+        src_low = (c.source or "").lower()
+        kind = (
+            "google_drive"
+            if "drive" in src_low or "google" in src_low
+            else "stored"
+        )
+        payload.append(
+            {
+                "filename": c.document_title or c.doc_id or "document",
+                "source_url": c.source_url or "",
+                "source_type": kind,
+                "page": 0,
+                "section": c.section_label or c.chunk_id or "",
+            }
+        )
+    return payload
 
 
 @app.post("/ask", response_model=AskResponse)
@@ -484,45 +898,106 @@ async def ask(
     ask_request: AskRequest,
     user_id: str = Depends(get_current_user),
 ):
+    rag_endpoint = "sync"
+
     async def do_ask(conn):
         rate_limiter = request.app.state.rate_limiter
         embedder = HttpEmbedder()
         logger.info("ask: embedding query (1 text)")
+        t_embed = time.perf_counter()
         query_vectors = await embedder.embed_many([ask_request.question])
+        record_rag_phase_seconds("embed", rag_endpoint, time.perf_counter() - t_embed)
         logger.info("ask: embedding succeeded")
         query_vec = query_vectors[0]
 
-        top_chunks = retrieve_top_k(
-            conn, query_vec, ask_request.top_k, ask_request.doc_id, user_id=None
+        t_retrieve = time.perf_counter()
+        top_chunks = _retrieve_for_ask(
+            conn, ask_request, query_vec, embedder.model, rag_endpoint
         )
+        record_rag_phase_seconds("retrieve", rag_endpoint, time.perf_counter() - t_retrieve)
 
-        MAX_CONTEXT_CHARS = 8000
-        context_parts = []
-        total_len = 0
-        if not top_chunks:
+        prompt = _ask_prompt_from_chunks(ask_request.question, top_chunks)
+        if prompt is None:
+            record_no_context_response(rag_endpoint)
             answer = "I don't have relevant context to answer that question."
             return AskResponse(answer=answer, top_chunks=[])
-        for c in top_chunks:
-            block = f"[doc_id={c.doc_id} chunk_id={c.chunk_id}]\n{c.content_snippet}\n"
-            if total_len + len(block) > MAX_CONTEXT_CHARS:
-                break
-            context_parts.append(block)
-            total_len += len(block)
 
-        context_str = "\n".join(context_parts) if context_parts else "(No relevant context found.)"
-        prompt = (
-            "Answer using only the context below. If the context doesn't contain enough information, say so.\n\n"
-            "Context:\n" + context_str + "\n\n"
-            "Question: " + ask_request.question
-        )
         logger.info("ask: acquiring rate limit token")
         await rate_limiter.acquire()
         logger.info("ask: rate limit acquired, calling LLM")
+        t_llm = time.perf_counter()
         answer = await llm_client.answer_with_context(prompt)
+        record_rag_phase_seconds("llm", rag_endpoint, time.perf_counter() - t_llm)
         logger.info("ask: LLM answered successfully")
         return AskResponse(answer=answer, top_chunks=top_chunks)
 
     return await with_db_conn_retry(request, do_ask)
+
+
+@app.post("/ask/stream")
+async def ask_stream(
+    request: Request,
+    ask_request: AskRequest,
+    user_id: str = Depends(get_current_user),
+):
+    """SSE stream: ``event: sources`` then ``event: token`` (JSON payloads), aligned with SPA useStreamingAsk."""
+
+    rag_endpoint = "stream"
+
+    async def do_prepare(conn):
+        rate_limiter = request.app.state.rate_limiter
+        embedder = HttpEmbedder()
+        logger.info("ask_stream: embedding query (1 text)")
+        t_embed = time.perf_counter()
+        query_vectors = await embedder.embed_many([ask_request.question])
+        record_rag_phase_seconds("embed", rag_endpoint, time.perf_counter() - t_embed)
+        query_vec = query_vectors[0]
+        t_retrieve = time.perf_counter()
+        top_chunks = _retrieve_for_ask(
+            conn, ask_request, query_vec, embedder.model, rag_endpoint
+        )
+        record_rag_phase_seconds("retrieve", rag_endpoint, time.perf_counter() - t_retrieve)
+        prompt = _ask_prompt_from_chunks(ask_request.question, top_chunks)
+        return rate_limiter, prompt, top_chunks
+
+    async def event_iter():
+        try:
+            rate_limiter, prompt, top_chunks = await with_db_conn_retry(request, do_prepare)
+        except Exception:
+            record_stream_retrieval_failed()
+            yield f"event: error\ndata: {json.dumps({'detail': 'retrieval_failed'})}\n\n"
+            return
+
+        if prompt is None:
+            record_no_context_response(rag_endpoint)
+            msg = json.dumps({"token": "I don't have relevant context to answer that question."})
+            yield f"event: token\ndata: {msg}\n\n"
+            yield f"event: sources\ndata: {json.dumps({'sources': [], 'chunks_used': 0})}\n\n"
+            return
+
+        payload = {"sources": _sources_payload_for_sse(top_chunks), "chunks_used": len(top_chunks)}
+        yield f"event: sources\ndata: {json.dumps(payload)}\n\n"
+
+        await rate_limiter.acquire()
+        t_llm = time.perf_counter()
+        try:
+            async for delta in llm_client.answer_with_context_stream(prompt):
+                if delta:
+                    yield f"event: token\ndata: {json.dumps({'token': delta})}\n\n"
+        except asyncio.CancelledError:
+            raise
+        except LLMRateLimitedError:
+            err_msg = json.dumps({"token": "\\n(Error: LLM rate limited.)"})
+            yield f"event: token\ndata: {err_msg}\n\n"
+        except (LLMServiceError, LLMTimeoutError, LLMUpstreamTimeoutError) as e:
+            err_msg = json.dumps({"token": "\\n(Error: LLM unavailable.)"})
+            yield f"event: token\ndata: {err_msg}\n\n"
+            logger.warning("ask_stream LLM error: %s", e)
+        finally:
+            record_rag_phase_seconds("llm", rag_endpoint, time.perf_counter() - t_llm)
+
+    return StreamingResponse(event_iter(), media_type="text/event-stream")
+
 
 @app.get("/documents", response_model=DocumentsListResponse)
 def get_documents(
@@ -530,23 +1005,77 @@ def get_documents(
     user_id: str = Depends(get_current_user),
 ):
     def do_list(conn):
-        rows = list_documents(conn, user_id=user_id)
+        rows = list_documents(conn)
         return DocumentsListResponse(
             documents=[
                 DocumentSummary(
                     doc_id=r[0],
                     title=r[1],
                     source=r[2],
+                    source_url=resolved_source_url(r[2], r[0], r[7]),
                     created_at=r[3],
                     source_modified_at=r[6],
                     num_chunks=r[4],
                     snippet=r[5],
+                    source_filename=r[8],
+                    embedding_model=r[9],
+                    chunking_config=r[10],
                 )
                 for r in rows
             ]
         )
 
     return with_db_conn_retry_sync(request, do_list)
+
+
+@app.post("/documents/{doc_id}/reindex", response_model=IngestResponse)
+async def reindex_document_endpoint(
+    doc_id: str,
+    request: Request,
+    body: ReindexRequest | None = None,
+    user_id: str = Depends(get_current_user),
+):
+    """
+    Re-chunk and re-embed a document from stored full_text (no re-upload).
+    Optional body overrides chunking_options.
+    """
+    async def do_reindex(conn):
+        full_text = get_document_full_text(conn, doc_id)
+        if full_text is None:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if not full_text.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Document has no stored full_text; re-ingest from source instead.",
+            )
+        opts = (
+            body.chunking_options
+            if body and body.chunking_options is not None
+            else ChunkingOptions()
+        )
+        try:
+            result = await reindex_document(conn, doc_id, full_text, chunking_options=opts)
+        except Exception as e:
+            logger.exception("reindex failed for %s", doc_id, exc_info=e)
+            raise HTTPException(status_code=503, detail="Reindex failed") from e
+        conn.commit()
+        return result
+
+    return await with_db_conn_retry(request, do_reindex)
+
+
+@app.delete("/documents/{doc_id}")
+def delete_document_route(
+    doc_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+):
+    def do_delete(conn):
+        if not remove_document_from_db(conn, doc_id):
+            raise HTTPException(status_code=404, detail="Document not found")
+        return {"ok": True}
+
+    return with_db_conn_retry_sync(request, do_delete)
 
 
 @app.get("/documents/similar-titles", response_model=SimilarTitlesResponse)
@@ -557,7 +1086,7 @@ def get_similar_titles(
     min_ratio: float = 0.82,
     user_id: str = Depends(get_current_user),
 ):
-    """Advisory fuzzy match of proposed name against this user's document titles."""
+    """Advisory fuzzy match of proposed name against all document titles in the shared library."""
     if not proposed.strip():
         return SimilarTitlesResponse(matches=[])
     if limit < 1 or limit > 20:
@@ -566,7 +1095,7 @@ def get_similar_titles(
         raise HTTPException(status_code=400, detail="min_ratio must be between 0.5 and 1.0")
 
     def do_similar(conn):
-        pairs = list_doc_title_pairs(conn, user_id)
+        pairs = list_doc_title_pairs(conn)
         raw = find_similar_titles(
             proposed,
             pairs,
@@ -586,6 +1115,29 @@ def get_similar_titles(
 @app.get("/health")
 def health():
     return {"healthy": True}
+
+
+@app.get("/health/ready")
+def health_ready(request: Request):
+    return build_ready_response(request)
+
+
+@app.get("/health/deep")
+async def health_deep(request: Request):
+    return await build_deep_response(request)
+
+
+if METRICS_ENABLED:
+
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics(request: Request):
+        """Prometheus scrape endpoint; optional Bearer METRICS_TOKEN."""
+        if METRICS_TOKEN:
+            auth = (request.headers.get("authorization") or "").strip()
+            if auth != f"Bearer {METRICS_TOKEN}":
+                raise HTTPException(status_code=401, detail="Unauthorized")
+        payload = generate_latest()
+        return Response(content=payload, media_type=CONTENT_TYPE_LATEST)
 
 
 @app.exception_handler(LLMTimeoutError)
