@@ -54,6 +54,20 @@ def _parse_database_url(url: str) -> dict | None:
 # Parsed connection kwargs for psycopg2 (avoids DSN parse errors when password contains =, &, ?).
 DATABASE_CONNECTION_KWARGS = _parse_database_url(DATABASE_URL) if DATABASE_URL else None
 
+
+def report_writer_database_url() -> str:
+    """Postgres URL for LangGraph AsyncPostgresSaver.
+
+    Supabase transaction-mode pooler (port 6543) breaks psycopg3 checkpointer setup even with
+    prepare_threshold=0. Prefer session mode (5432), then DIRECT_DATABASE_URL, then DATABASE_URL.
+    """
+    direct = os.getenv("DIRECT_DATABASE_URL", "").strip().strip("'\"")
+    if direct:
+        return direct
+    if "pooler.supabase.com" in DATABASE_URL and ":6543" in DATABASE_URL:
+        return DATABASE_URL.replace(":6543/", ":5432/", 1)
+    return DATABASE_URL
+
 DB_PATH = os.getenv("DATABASE_PATH", "verbiage.db")
 
 # OpenAI: when OPENAI_API_KEY is set, use OpenAI for embeddings and LLM first; optional fallback to Ollama via env flags.
@@ -72,6 +86,9 @@ EMBED_MAX_ATTEMPTS = int(os.getenv("EMBED_MAX_ATTEMPTS", 3))
 LLM_BASE_URL = os.getenv("LLM_BASE_URL", "http://localhost:11434")
 LLM_MODEL = os.getenv("LLM_MODEL", "llama3.1:8b")
 LLM_OPENAI_MODEL = os.getenv("LLM_OPENAI_MODEL", "gpt-4o-mini")
+# Low (not zero) so borderline retrievals resolve consistently toward quoting relevant
+# passages instead of flip-flopping into spurious "not enough context" refusals.
+LLM_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
 LLM_TIMEOUT_SECONDS = int(os.getenv("LLM_TIMEOUT_SECONDS", 60))
 LLM_MAX_ATTEMPTS = int(os.getenv("LLM_MAX_ATTEMPTS", 3))
 LLM_TOKEN_LIMIT = int(os.getenv("LLM_TOKEN_LIMIT", 10))
@@ -102,6 +119,9 @@ GOOGLE_REDIRECT_URI = _google_env(
 )
 GOOGLE_DRIVE_DEFAULT_FOLDER_ID = _google_env("GOOGLE_DRIVE_DEFAULT_FOLDER_ID")
 GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL = _google_env("GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL")
+# Jobs root: parent folder of address-named job photo folders (Report Writer Step 1 lookup).
+GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID = _google_env("GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID")
+GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL = _google_env("GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL")
 
 # Supabase Auth: verify JWTs and expose URL/anon key to frontend via GET /config
 # SUPABASE_JWT_SECRET must be Project Settings → API → JWT Secret (the symmetric secret used
@@ -140,3 +160,11 @@ _raw_sim_thresh = os.getenv("RAG_SIMILARITY_ALERT_THRESHOLD", "").strip()
 RAG_SIMILARITY_ALERT_THRESHOLD: float | None = (
     float(_raw_sim_thresh) if _raw_sim_thresh else None
 )
+
+# Visual Crossing Timeline API — historical wind for Report Writer weather section.
+VISUAL_CROSSING_API_KEY = os.getenv("VISUAL_CROSSING_API_KEY", "").strip()
+
+# Cross-encoder reranking of the retrieved candidate pool before prompt assembly.
+# Off by default: loading the ~100MB CrossEncoder is undesirable in tests/CI. Enable
+# in deployment with RERANK_ENABLED=1.
+RERANK_ENABLED = os.getenv("RERANK_ENABLED", "").lower() in ("1", "true", "yes")

@@ -18,10 +18,12 @@ from app.config import (
     LLM_MAX_ATTEMPTS,
     LLM_MODEL,
     LLM_OPENAI_MODEL,
+    LLM_TEMPERATURE,
     LLM_TIMEOUT_SECONDS,
     OPENAI_API_KEY,
 )
 from app.errors import LLMRateLimitedError, LLMServiceError, LLMUpstreamTimeoutError
+from app.http_client import get_async_client
 from app.monitoring.metrics import record_upstream_fallback, record_upstream_timeout
 
 logger = logging.getLogger(__name__)
@@ -41,15 +43,16 @@ async def _answer_openai(prompt: str, temperature: float | None = None) -> str:
             }
             if temperature is not None:
                 payload["temperature"] = temperature
-            async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
-                resp = await client.post(
-                    OPENAI_CHAT_URL,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": f"Bearer {OPENAI_API_KEY}",
-                    },
-                    json=payload,
-                )
+            client = get_async_client()
+            resp = await client.post(
+                OPENAI_CHAT_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {OPENAI_API_KEY}",
+                },
+                json=payload,
+                timeout=LLM_TIMEOUT_SECONDS,
+            )
             if resp.status_code == 429:
                 retry_after = resp.headers.get("retry-after")
                 logger.warning(
@@ -108,11 +111,12 @@ async def _answer_ollama(prompt: str, temperature: float | None = None) -> str:
             }
             if temperature is not None:
                 payload["options"] = {"temperature": temperature}
-            async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
-                resp = await client.post(
-                    url=f"{LLM_BASE_URL.rstrip('/')}/api/chat",
-                    json=payload,
-                )
+            client = get_async_client()
+            resp = await client.post(
+                url=f"{LLM_BASE_URL.rstrip('/')}/api/chat",
+                json=payload,
+                timeout=LLM_TIMEOUT_SECONDS,
+            )
             if resp.status_code == 429:
                 raise LLMRateLimitedError("LLM rate limited")
             if resp.status_code >= 400:
@@ -120,7 +124,8 @@ async def _answer_ollama(prompt: str, temperature: float | None = None) -> str:
                     f"LLM API error {resp.status_code}: {resp.text[:200]}"
                 )
             data = resp.json()
-            text = data.get("message", {}).get("content", "").strip()
+            msg = data.get("message") or {}
+            text = (msg.get("content") or "").strip()
             return text
         except httpx.TimeoutException:
             last_exc = LLMUpstreamTimeoutError("LLM request timed out")
@@ -152,22 +157,25 @@ async def _answer_ollama(prompt: str, temperature: float | None = None) -> str:
 async def answer_with_context(prompt: str, temperature: float | None = None) -> str:
     """Use OpenAI when OPENAI_API_KEY is set, else Ollama. If OpenAI fails and LLM_FALLBACK_TO_LOCAL is set, use Ollama.
 
-    temperature is optional and left unset (provider default) in production; the eval
-    harness pins it to 0 so the faithfulness gate scores a reproducible generation.
+    When temperature is None we fall back to LLM_TEMPERATURE (a low default) rather than
+    the provider default of 1.0, so production generations stay stable instead of
+    flip-flopping on borderline retrievals. The eval harness passes temperature=0.0
+    explicitly so the faithfulness gate scores a reproducible generation.
     """
+    temp = LLM_TEMPERATURE if temperature is None else temperature
     if OPENAI_API_KEY:
         try:
-            return await _answer_openai(prompt, temperature=temperature)
+            return await _answer_openai(prompt, temperature=temp)
         except Exception as e:
             if LLM_FALLBACK_TO_LOCAL:
                 logger.warning("OpenAI LLM failed, falling back to local: %s", e)
                 record_upstream_fallback("llm")
-                return await _answer_ollama(prompt, temperature=temperature)
+                return await _answer_ollama(prompt, temperature=temp)
             raise
-    return await _answer_ollama(prompt, temperature=temperature)
+    return await _answer_ollama(prompt, temperature=temp)
 
 
-async def _answer_openai_stream(prompt: str):
+async def _answer_openai_stream(prompt: str, temperature: float | None = None):
     """Stream OpenAI chat completion content deltas."""
     headers = {
         "Content-Type": "application/json",
@@ -178,46 +186,54 @@ async def _answer_openai_stream(prompt: str):
         "messages": [{"role": "user", "content": prompt}],
         "stream": True,
     }
-    async with httpx.AsyncClient(timeout=LLM_TIMEOUT_SECONDS) as client:
-        async with client.stream(
-            "POST",
-            OPENAI_CHAT_URL,
-            headers=headers,
-            json=payload,
-        ) as resp:
-            if resp.status_code == 429:
-                raise LLMRateLimitedError("OpenAI rate limited")
-            if resp.status_code >= 400:
-                err_txt = await resp.aread()
-                snippet = err_txt[:200].decode(errors="replace") if err_txt else "(empty)"
-                raise LLMServiceError(
-                    f"OpenAI API error {resp.status_code}: {snippet}"
-                )
-            async for line in resp.aiter_lines():
-                line = line.strip()
-                if not line or not line.startswith("data:"):
+    if temperature is not None:
+        payload["temperature"] = temperature
+    client = get_async_client()
+    async with client.stream(
+        "POST",
+        OPENAI_CHAT_URL,
+        headers=headers,
+        json=payload,
+        timeout=LLM_TIMEOUT_SECONDS,
+    ) as resp:
+        if resp.status_code == 429:
+            raise LLMRateLimitedError("OpenAI rate limited")
+        if resp.status_code >= 400:
+            err_txt = await resp.aread()
+            snippet = err_txt[:200].decode(errors="replace") if err_txt else "(empty)"
+            raise LLMServiceError(
+                f"OpenAI API error {resp.status_code}: {snippet}"
+            )
+        async for line in resp.aiter_lines():
+            line = line.strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data = line.removeprefix("data:").strip()
+            if data == "[DONE]":
+                break
+            try:
+                j = json.loads(data)
+                choice = (j.get("choices") or [None])[0]
+                if not choice:
                     continue
-                data = line.removeprefix("data:").strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    j = json.loads(data)
-                    choice = (j.get("choices") or [None])[0]
-                    if not choice:
-                        continue
-                    delta = choice.get("delta") or {}
-                    content = delta.get("content") or ""
-                    if content:
-                        yield content
-                except json.JSONDecodeError:
-                    continue
+                delta = choice.get("delta") or {}
+                content = delta.get("content") or ""
+                if content:
+                    yield content
+            except json.JSONDecodeError:
+                continue
 
 
-async def answer_with_context_stream(prompt: str):
-    """Async iterator of answer text deltas. OpenAI streamed; otherwise one chunk from non-stream APIs."""
+async def answer_with_context_stream(prompt: str, temperature: float | None = None):
+    """Async iterator of answer text deltas. OpenAI streamed; otherwise one chunk from non-stream APIs.
+
+    When temperature is None we fall back to LLM_TEMPERATURE (a low default) so the
+    streamed generation users actually see is as stable as the non-stream/eval paths.
+    """
+    temp = LLM_TEMPERATURE if temperature is None else temperature
     if OPENAI_API_KEY:
         try:
-            async for part in _answer_openai_stream(prompt):
+            async for part in _answer_openai_stream(prompt, temperature=temp):
                 yield part
             return
         except LLMRateLimitedError:
@@ -230,11 +246,11 @@ async def answer_with_context_stream(prompt: str):
             if LLM_FALLBACK_TO_LOCAL:
                 logger.warning("OpenAI streaming failed, falling back to local once: %s", e)
                 record_upstream_fallback("llm")
-                text = await _answer_ollama(prompt)
+                text = await _answer_ollama(prompt, temperature=temp)
                 if text:
                     yield text
                 return
             raise
-    text = await _answer_ollama(prompt)
+    text = await _answer_ollama(prompt, temperature=temp)
     if text:
         yield text

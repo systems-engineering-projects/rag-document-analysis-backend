@@ -16,6 +16,25 @@ export interface Message {
   chunks_used?: number
 }
 
+/** One self-contained lookup: a query and the passages it returned. Not a chat turn. */
+export interface LookupResult {
+  id: string
+  query: string
+  answer: string
+  sources: Source[]
+  chunksUsed: number
+  streaming: boolean
+}
+
+/** A passage the user kept aside to reuse while drafting a new report. */
+export interface SavedPassage {
+  id: string
+  text: string
+  query: string
+  sources: Source[]
+  savedAt: number
+}
+
 export interface RetrievedChunk {
   chunk_id: string
   doc_id: string
@@ -118,4 +137,150 @@ export interface IngestGoogleDriveResponse {
   skipped: number
   errors: string[]
   doc_ids: string[]
+}
+
+export interface ReportWriterSource {
+  chunk_id?: string
+  doc_id?: string
+  score?: number
+  snippet?: string
+  document_title?: string | null
+  source_url?: string | null
+}
+
+export interface SectionContent {
+  section_key: string
+  content: string
+  revision_id?: string | null
+  origin?: string | null
+  sources?: ReportWriterSource[]
+}
+
+export interface ClaimPropertyMetadata {
+  report_type?: string
+  address?: string
+  property_type?: string
+  storm_id?: string
+  storm_name?: string
+  storm_date?: string
+  storm_date_iso?: string
+  storm_type?: string
+  storm_category?: string
+  landfall_region?: string
+  wind_speed_mph?: string
+  wind_gust_mph?: string
+  weather_stations?: string
+  weather_resolved_address?: string
+  weather_date_iso?: string
+  weather_source?: string
+  weather_fetched_at?: string
+  weather_fetch_key?: string
+  [key: string]: string | undefined
+}
+
+export interface WeatherSnapshot {
+  wind_speed_mph: number | null
+  wind_gust_mph: number | null
+  stations: string[]
+  resolved_address: string
+  latitude: number | null
+  longitude: number | null
+  date_iso: string
+  date_display: string
+  source: string
+  fetch_key: string
+}
+
+export interface ReportTypeSection {
+  key: string
+  label: string
+}
+
+export interface ReportTypeDefinition {
+  id: string
+  label: string
+  description: string
+  sections: ReportTypeSection[]
+}
+
+export interface Claim {
+  claim_id: string
+  user_id: string
+  title: string
+  property_metadata: Record<string, string>
+  field_notes: string
+  status: string
+  created_at?: string | null
+  updated_at?: string | null
+  sections?: Record<string, SectionContent>
+}
+
+export interface ClaimCreatePayload {
+  title?: string
+  property_metadata?: Record<string, string>
+  field_notes?: string
+}
+
+export interface ClaimUpdatePayload {
+  title?: string
+  property_metadata?: Record<string, string>
+  field_notes?: string
+}
+
+export interface GenerationRun {
+  run_id: string
+  claim_id: string
+  status: string
+  thread_id: string
+  started_at?: string | null
+  completed_at?: string | null
+  error?: string | null
+  sections?: Record<string, SectionContent>
+}
+
+export interface ReportWriterImage {
+  image_id: string
+  claim_id: string
+  filename: string
+  content_type: string
+  size_bytes: number
+  storage_path?: string | null
+  drive_file_id?: string | null
+  source_url?: string | null
+  vision_analysis?: Record<string, unknown> | null
+  analysis_status?: string | null
+  sort_order?: number
+}
+
+export interface DriveFolderMatch {
+  id: string
+  name: string
+  score: number
+  source_url: string
+}
+
+export interface PhotoAnalysisCounts {
+  total: number
+  pending: number
+  running: number
+  succeeded: number
+  failed: number
+  with_damage?: number
+}
+
+export interface GenerationSectionState {
+  content: string
+  streaming: boolean
+  sources: ReportWriterSource[]
+}
+
+export interface GenerationState {
+  runId: string | null
+  claimId: string | null
+  activeNode: string | null
+  status: 'idle' | 'running' | 'complete' | 'refused' | 'error'
+  refusalReason: string | null
+  retrievedSources: ReportWriterSource[]
+  sections: Record<string, GenerationSectionState>
+  error: string | null
 }
