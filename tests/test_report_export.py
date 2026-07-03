@@ -11,26 +11,26 @@ import pytest
 from app.report_writer.boilerplate import purpose_text, weather_text
 from app.report_writer.docx_ooxml import xml_escape
 from app.report_writer.export import draft_to_docx_bytes, draft_to_pdf_bytes
-from app.report_writer.report_document import build_report_document
+from app.report_writer.report_document import _read_image_bytes, build_report_document
 
 
 @pytest.fixture
 def sample_claim() -> dict:
     return {
         "claim_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-        "title": "Huseman",
+        "title": "Sample Client",
         "property_metadata": {
             "report_type": "engineering",
-            "address": "3795 Riviera Cir, Bonita Springs, FL 34134",
+            "address": "100 Example Lane, Testville, FL 30001",
             "property_type": "single-family",
-            "client_name": "Huseman",
+            "client_name": "Sample Client",
             "inspection_date": "Sep 15, 2023",
             "prepared_by": "Licensed Professional Engineer",
             "storm_name": "Ian",
             "storm_date": "September 28, 2022",
             "storm_type": "hurricane",
             "storm_category": "Cat 4",
-            "landfall_region": "Near Fort Myers, FL",
+            "landfall_region": "Near Example Coast, FL",
             "include_engineering_letter": "true",
         },
         "field_notes": "Roof and interior damage observed.",
@@ -80,9 +80,27 @@ def test_weather_boilerplate_includes_mph_when_metadata_present(sample_claim: di
     assert "KRSW" in weather
 
 
+def test_read_image_bytes_falls_back_to_drive_when_storage_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_read(_path: str) -> bytes:
+        raise OSError("missing file")
+
+    def fake_download(file_id: str, _name: str) -> tuple[bytes, str]:
+        calls.append(file_id)
+        return b"\xff\xd8\xff", "image/jpeg"
+
+    monkeypatch.setattr("app.report_writer.report_document.read_claim_image_bytes", fake_read)
+    monkeypatch.setattr("app.drive_client.download_drive_file_bytes", fake_download)
+
+    data = _read_image_bytes({"storage_path": "user/claim/img.jpg", "drive_file_id": "drive-123"})
+    assert data == b"\xff\xd8\xff"
+    assert calls == ["drive-123"]
+
+
 def test_build_report_document(sample_claim: dict, sample_sections: dict[str, dict]) -> None:
     doc = build_report_document(sample_claim, sample_sections, images=[])
-    assert doc.client_name == "Huseman"
+    assert doc.client_name == "Sample Client"
     assert doc.report_number == "A1B2C3D4"
     assert len(doc.sections) == 4
     assert doc.sections[-1].key == "recommendations_conclusion"

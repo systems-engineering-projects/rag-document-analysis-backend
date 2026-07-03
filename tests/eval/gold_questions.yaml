@@ -16,7 +16,7 @@ questions:
     category: answerable_multi
     must_mention: ["storm-created opening", "water"]
 
-  - id: alton_rd_roof
+  - id: sample_road_roof
     question: "What roof damage was found at 100 Harbor Example Road in Sampletown?"
     category: answerable_single
     must_mention: ["shingles"]
@@ -26,10 +26,25 @@ questions:
     category: answerable_multi
     must_mention: ["tile", "adhering"]
 
-  - id: naples_moisture_cause
+  - id: sample_city_moisture_cause
     question: "What caused the interior moisture at 412 Example Drive in Sample City?"
     category: answerable_single
     must_mention: ["plumbing", "leak"]
+
+  - id: hail_tile_gulfview
+    question: "What hail damage was found on the tile roof at 500 Palm Example Boulevard in Gulfview?"
+    category: answerable_single
+    must_mention: ["hail", "tile"]
+
+  - id: soffit_fascia_surfside
+    question: "Describe the soffit and fascia damage at 150 Ocean Example Terrace in Surfside."
+    category: answerable_single
+    must_mention: ["soffit", "fascia"]
+
+  - id: no_storm_damage_groveport
+    question: "Was any storm-related roof damage found at 250 Mango Example Court in Groveport?"
+    category: answerable_single
+    must_mention: ["no storm-related", "metal"]
 
   - id: wyoming_hail
     question: "What hail damage was found on roofs in Wyoming?"
@@ -38,3 +53,14 @@ questions:
   - id: earthquake_foundation
     question: "Summarize the earthquake and seismic foundation damage reported in the inspections."
     category: unanswerable
+
+  - id: nearby_ian_sampletown
+    question: "Which synthetic places are closest that had the same storm?"
+    category: answerable_multi
+    query_mode: nearby_storm
+    claim_context:
+      address: "100 Harbor Example Road, Sampletown, FL 30010"
+      storm_id: ian-2022
+      latitude: 26.976
+      longitude: -82.090
+    must_mention: ["Maple", "Willow"]

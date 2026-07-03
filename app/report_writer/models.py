@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -74,6 +76,15 @@ class ResumeRequest(BaseModel):
     action: str = Field(default="continue", description="continue | cancel")
 
 
+class CancelGenerationRequest(BaseModel):
+    run_id: str
+
+
+class BatchCancelResponse(BaseModel):
+    status: str = "cancelled"
+    cancelled_jobs: int = 0
+
+
 class ReportTypeSectionModel(BaseModel):
     key: str
     label: str
@@ -103,8 +114,33 @@ class DriveFolderMatchResponse(BaseModel):
     jobs_root: dict | None = None
 
 
+class AddressSuggestionModel(BaseModel):
+    id: str
+    label: str
+    address: str
+    address2: str = ""
+    city: str = ""
+    state: str = ""
+    zip: str = ""
+
+
+class AddressSuggestResponse(BaseModel):
+    suggestions: list[AddressSuggestionModel] = Field(default_factory=list)
+
+
 class PhotoSyncResponse(BaseModel):
     batch_id: str | None = None
+    total: int = 0
+    image_count: int = 0
+    job_ids: list[str] = Field(default_factory=list)
+    enqueued: int = 0
+
+
+class PhotoRetryStuckResponse(BaseModel):
+    reset_images: int = 0
+    reclaimed_jobs: int = 0
+    batch_id: str | None = None
+    enqueued: int = 0
     total: int = 0
     image_count: int = 0
     job_ids: list[str] = Field(default_factory=list)
@@ -123,14 +159,51 @@ class PhotoSyncRequest(BaseModel):
     folder_id: str | None = Field(default=None, description="Override drive_photo_folder_id on claim")
 
 
-class WeatherResponse(BaseModel):
+class WeatherCandidateModel(BaseModel):
+    id: str
+    metric: Literal["wind_speed", "wind_gust", "hail_size", "precip"]
+    value: float
+    unit: str
+    source: str
+    label: str
+    station: str | None = None
+    distance_mi: float | None = None
+    tier: int
+    recommended: bool = False
+    recommendation_reason: str | None = None
+
+
+class WeatherOptionsResponse(BaseModel):
     wind_speed_mph: float | None = None
     wind_gust_mph: float | None = None
+    hail_size_in: float | None = None
+    precip_in: float | None = None
     stations: list[str] = Field(default_factory=list)
     resolved_address: str = ""
     latitude: float | None = None
     longitude: float | None = None
     date_iso: str
     date_display: str
-    source: str = "visual_crossing"
+    source: str = "multi"
     fetch_key: str = ""
+    candidates: list[WeatherCandidateModel] = Field(default_factory=list)
+    selected: dict[str, str] = Field(default_factory=dict)
+    attribution: list[str] = Field(default_factory=list)
+
+
+# Backward-compatible alias
+WeatherResponse = WeatherOptionsResponse
+
+
+class PropertyMapResponse(BaseModel):
+    resolved_address: str = ""
+    latitude: float | None = None
+    longitude: float | None = None
+    fetch_key: str = ""
+    satellite_url: str | None = None
+    roadmap_url: str | None = None
+    property_map_satellite_path: str | None = None
+    property_map_roadmap_path: str | None = None
+    satellite_preview: str = ""
+    roadmap_preview: str = ""
+    attribution: list[str] = Field(default_factory=lambda: ["Map data © Google"])

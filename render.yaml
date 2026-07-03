@@ -1,34 +1,34 @@
 # Render Blueprint (https://render.com/docs/blueprint-spec)
 #
-# Codifies the deploy settings that matter for this service. The most important line
-# is `healthCheckPath: /health/ready` — readiness returns 503 while the cross-encoder
-# reranker is still warming up, so Render holds traffic off the instance until the
-# model is loaded instead of routing a request that would load it on the request path.
+# Web services:
+#   rag-document-analysis-backend — prod (API + ingest worker + Report Writer)
+#   verbiage-demo — public Ask-only demo (see docs/demo-deploy.md)
 #
-# Secrets (DATABASE_URL, OPENAI_API_KEY, SUPABASE_*, GOOGLE_*, etc.) are intentionally
-# NOT defined here: they use `sync: false` so they stay managed in the Render dashboard
-# and a blueprint sync can never overwrite or print them.
+# Optional separate worker (extra ~$7/mo): see docs/render-worker-setup.md
+#
+# Sub-2GB instances: RERANK_ENABLED=0 avoids ~100MB CrossEncoder + warm-up 503s.
+# INGEST_WORKER_ENABLED=1 processes photo vision on this service (no second worker).
+#
+# Secrets use sync: false — managed in the Render dashboard.
 services:
   - type: web
     name: rag-document-analysis-backend
     runtime: docker
     dockerfilePath: ./Dockerfile
-    # Readiness probe: gates traffic on DB + reranker warm-up (app/health.py).
     healthCheckPath: /health/ready
     envVars:
-      # Cross-encoder reranking is on in production.
       - key: RERANK_ENABLED
+        value: "0"
+      - key: INGEST_WORKER_ENABLED
         value: "1"
-      # The reranker model is baked into the image at build time; keep the HF Hub
-      # offline at runtime so a cold start never re-downloads it. Must match the
-      # HF_HOME used in the Dockerfile.
+      - key: REPORT_EXPORT_MAX_PHOTOS
+        value: "12"
       - key: HF_HOME
         value: /app/hf-cache
       - key: HF_HUB_OFFLINE
         value: "1"
       - key: TRANSFORMERS_OFFLINE
         value: "1"
-      # --- Secrets / environment-specific: managed in the dashboard, not in git ---
       - key: DATABASE_URL
         sync: false
       - key: OPENAI_API_KEY
@@ -56,4 +56,52 @@ services:
       - key: GOOGLE_DRIVE_DEFAULT_FOLDER_ID
         sync: false
       - key: GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL
+        sync: false
+
+  - type: web
+    name: verbiage-demo
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health/ready
+    plan: starter
+    envVars:
+      - key: DEMO_MODE
+        value: "1"
+      - key: DEMO_ANONYMOUS
+        value: "1"
+      - key: DEMO_OPEN_SIGNUP
+        value: "0"
+      - key: DEMO_ASK_LIMIT
+        value: "10"
+      - key: DEMO_ASK_WINDOW_SECONDS
+        value: "3600"
+      - key: DEMO_SIGNUP_LIMIT
+        value: "5"
+      - key: RERANK_ENABLED
+        value: "0"
+      - key: INGEST_WORKER_ENABLED
+        value: "0"
+      - key: LLM_TOKEN_LIMIT
+        value: "5"
+      - key: HF_HOME
+        value: /app/hf-cache
+      - key: HF_HUB_OFFLINE
+        value: "1"
+      - key: TRANSFORMERS_OFFLINE
+        value: "1"
+      - key: DATABASE_URL
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_ANON_KEY
+        sync: false
+      - key: SUPABASE_JWT_SECRET
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: PROD_SUPABASE_PROJECT_REF
         sync: false

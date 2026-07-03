@@ -5,7 +5,6 @@ import {
   createClaim,
   deleteClaim,
   exportClaimDocx,
-  fetchClaimPdfBlob,
   getClaim,
   listClaims,
   listReportTypes,
@@ -14,12 +13,21 @@ import {
   updateSection,
 } from '../../api/reportWriter'
 import type { Claim } from '../../types'
+import { composeFullAddress } from '../../lib/address'
+import {
+  canGenerateFromDraft,
+  generateTitleFromBlockers,
+  getGenerateBlockers,
+} from '../../lib/reportWriterGenerate'
+import { useClaimPdfPreview } from '../../hooks/useClaimPdfPreview'
 import { useClaimPhotoSync } from '../../hooks/useClaimPhotoSync'
-import { useClaimWeather } from '../../hooks/useClaimWeather'
+import { useClaimWeather, clearWeatherMetadata } from '../../hooks/useClaimWeather'
+import { usePropertyMap, clearPropertyMapMetadata } from '../../hooks/usePropertyMap'
 import { useReportWriterStream } from '../../hooks/useReportWriterStream'
 import { ClaimForm } from './ClaimForm'
 import { ClaimList } from './ClaimList'
 import { DraftEditor } from './DraftEditor'
+import { GeneratePrerequisitesBanner } from './GeneratePrerequisitesBanner'
 import { GenerationProgress } from './GenerationProgress'
 import { PhotoAnalysisBanner } from './PhotoAnalysisBanner'
 import { RunHistory } from './RunHistory'
@@ -39,9 +47,24 @@ export function ReportWriterTab() {
   const queryClient = useQueryClient()
   const [activeId, setActiveId] = useState<string | null>(null)
   const [localDraft, setLocalDraft] = useState<Claim | null>(null)
-  const [pdfPreviewUrl, setPdfPreviewUrl] = useState<string | null>(null)
-  const [pdfLoading, setPdfLoading] = useState(false)
-  const { state: genState, generating, generate, reset: resetStream } = useReportWriterStream()
+  const {
+    modalOpen: pdfModalOpen,
+    iframeUrl: pdfIframeUrl,
+    loading: pdfLoading,
+    prefetch: prefetchPdf,
+    openPreview: openPdfPreview,
+    invalidate: invalidatePdfPreview,
+    cancel: cancelPdfPreview,
+    closePreview: closePdfPreview,
+  } = useClaimPdfPreview()
+  const {
+    state: genState,
+    generating,
+    cancelling,
+    generate,
+    cancel: cancelGeneration,
+    reset: resetStream,
+  } = useReportWriterStream()
   const photoSync = useClaimPhotoSync(activeId)
 
   const reportTypesQuery = useQuery({
@@ -67,11 +90,13 @@ export function ReportWriterTab() {
   })
 
   const draft = localDraft ?? claimQuery.data ?? emptyClaim()
+  const fullAddress = composeFullAddress(draft.property_metadata ?? {})
   const reportTypes = reportTypesQuery.data ?? []
   const activeReportType = reportTypes.find(t => t.id === draft.property_metadata?.report_type)
   const sectionKeys = activeReportType?.sections.map(s => s.key) ?? []
   const hasGeneratedContent = Object.values(draft.sections ?? {}).some(s => (s.content ?? '').trim())
-  const canGenerate = !!draft.property_metadata?.report_type && !!draft.field_notes.trim()
+  const generateBlockers = getGenerateBlockers(draft)
+  const canGenerate = canGenerateFromDraft(draft)
 
   const updateDraft = useCallback(
     (updater: (prev: Claim) => Claim) => {
@@ -82,14 +107,43 @@ export function ReportWriterTab() {
 
   const weather = useClaimWeather({
     claimId: activeId,
-    address: draft.property_metadata?.address ?? '',
+    address: fullAddress,
     stormDate: draft.property_metadata?.storm_date ?? '',
     stormDateIso: draft.property_metadata?.storm_date_iso ?? '',
     metadata: draft.property_metadata ?? {},
     onMetadataPatch: patch =>
+      updateDraft(prev => {
+        const nextMeta = { ...prev.property_metadata }
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === '') delete nextMeta[k]
+          else if (v !== undefined) nextMeta[k] = v
+        }
+        return { ...prev, property_metadata: nextMeta }
+      }),
+    onWeatherClear: () =>
       updateDraft(prev => ({
         ...prev,
-        property_metadata: { ...prev.property_metadata, ...patch },
+        property_metadata: clearWeatherMetadata(prev.property_metadata ?? {}) as Record<string, string>,
+      })),
+  })
+
+  const propertyMap = usePropertyMap({
+    claimId: activeId,
+    address: fullAddress,
+    metadata: draft.property_metadata ?? {},
+    onMetadataPatch: patch =>
+      updateDraft(prev => {
+        const nextMeta = { ...prev.property_metadata }
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === '') delete nextMeta[k]
+          else if (v !== undefined) nextMeta[k] = v
+        }
+        return { ...prev, property_metadata: nextMeta }
+      }),
+    onPropertyMapClear: () =>
+      updateDraft(prev => ({
+        ...prev,
+        property_metadata: clearPropertyMapMetadata(prev.property_metadata ?? {}) as Record<string, string>,
       })),
   })
 
@@ -117,8 +171,30 @@ export function ReportWriterTab() {
 
   const sectionSaveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
 
+  const flushPendingSectionSaves = useCallback(async () => {
+    if (!activeId) return
+    const timers = sectionSaveTimers.current
+    const currentDraft = localDraft ?? claimQuery.data
+    const pendingKeys = Object.keys(timers)
+    await Promise.all(
+      pendingKeys.map(async key => {
+        clearTimeout(timers[key])
+        delete timers[key]
+        const content = currentDraft?.sections?.[key]?.content ?? ''
+        await updateSection(activeId, key, content).catch(() => {})
+      }),
+    )
+  }, [activeId, localDraft, claimQuery.data])
+
+  const generateTitle = generateTitleFromBlockers(generateBlockers, {
+    photoFolderHint: !draft.property_metadata?.drive_photo_folder_id
+      ? 'Link a photo folder in Step 2 for better draft quality'
+      : undefined,
+  })
+
   const handleSectionChange = useCallback(
     (key: string, content: string) => {
+      invalidatePdfPreview()
       updateDraft(prev => ({
         ...prev,
         sections: {
@@ -133,7 +209,7 @@ export function ReportWriterTab() {
         updateSection(activeId, key, content).catch(() => {})
       }, 800)
     },
-    [activeId, updateDraft],
+    [activeId, invalidatePdfPreview, updateDraft],
   )
 
   const handleGenerate = async () => {
@@ -146,12 +222,32 @@ export function ReportWriterTab() {
       )
       if (!ok) return
     }
+    await flushPendingSectionSaves()
     await saveMutation.mutateAsync()
+    invalidatePdfPreview()
     resetStream()
-    await generate(activeId, `/report-writer/claims/${activeId}/generate`, undefined, sectionKeys)
+    const wasCancelled = await generate(
+      activeId,
+      `/report-writer/claims/${activeId}/generate`,
+      undefined,
+      sectionKeys,
+    )
+    if (wasCancelled) {
+      setLocalDraft(null)
+      queryClient.invalidateQueries({ queryKey: ['report-writer-claim', activeId] })
+      return
+    }
     setLocalDraft(null)
     queryClient.invalidateQueries({ queryKey: ['report-writer-claim', activeId] })
     queryClient.invalidateQueries({ queryKey: ['report-writer-runs', activeId] })
+    prefetchPdf(activeId)
+  }
+
+  const handleCancelGeneration = async () => {
+    await cancelGeneration()
+    if (!activeId) return
+    setLocalDraft(null)
+    queryClient.invalidateQueries({ queryKey: ['report-writer-claim', activeId] })
   }
 
   const handleConfirmPhotoSync = async () => {
@@ -162,15 +258,22 @@ export function ReportWriterTab() {
   }
 
   const handleRegenerateSection = async (sectionKey: string) => {
-    if (!activeId) return
-    await generate(
+    if (!activeId || generating) return
+    invalidatePdfPreview()
+    const wasCancelled = await generate(
       activeId,
       `/report-writer/claims/${activeId}/sections/${sectionKey}/regenerate`,
       { section_key: sectionKey },
       sectionKeys,
     )
+    if (wasCancelled) {
+      setLocalDraft(null)
+      queryClient.invalidateQueries({ queryKey: ['report-writer-claim', activeId] })
+      return
+    }
     setLocalDraft(null)
     queryClient.invalidateQueries({ queryKey: ['report-writer-claim', activeId] })
+    prefetchPdf(activeId)
   }
 
   const sources =
@@ -186,6 +289,7 @@ export function ReportWriterTab() {
         activeId={activeId}
         reportTypes={reportTypes}
         onSelect={id => {
+          invalidatePdfPreview()
           setActiveId(id)
           setLocalDraft(null)
           resetStream()
@@ -195,7 +299,7 @@ export function ReportWriterTab() {
 
       <div style={{ flex: 1, minWidth: 0 }}>
         {!activeId ? (
-          <p style={{ color: '#888', fontSize: 14 }}>
+          <p style={{ color: 'var(--app-text-subtle)', fontSize: 14 }}>
             Create or select a claim to draft a report from field notes and similar past reports.
           </p>
         ) : (
@@ -205,7 +309,7 @@ export function ReportWriterTab() {
                 type="button"
                 onClick={() => saveMutation.mutate()}
                 disabled={saveMutation.isPending}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #d0d7de', cursor: 'pointer' }}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
               >
                 Save
               </button>
@@ -213,20 +317,15 @@ export function ReportWriterTab() {
                 type="button"
                 onClick={handleGenerate}
                 disabled={generating || !canGenerate}
-                title={
-                  !draft.property_metadata?.report_type
-                    ? 'Select a report type first'
-                    : !draft.property_metadata?.drive_photo_folder_id
-                      ? 'Link a photo folder in Step 2 for better draft quality'
-                      : undefined
-                }
+                title={generateTitle}
                 style={{
                   padding: '6px 12px',
                   borderRadius: 6,
                   border: 'none',
-                  background: '#0969da',
-                  color: '#fff',
-                  cursor: 'pointer',
+                  background: 'var(--app-primary)',
+                  color: 'var(--app-on-primary)',
+                  cursor: generating || !canGenerate ? 'not-allowed' : 'pointer',
+                  opacity: generating || !canGenerate ? 0.6 : 1,
                 }}
               >
                 {generating ? 'Generating…' : 'Generate draft'}
@@ -234,31 +333,27 @@ export function ReportWriterTab() {
               <button
                 type="button"
                 disabled={pdfLoading}
-                onClick={async () => {
+                onClick={() => {
                   if (!activeId) return
-                  setPdfLoading(true)
-                  try {
-                    const blob = await fetchClaimPdfBlob(activeId)
-                    const url = URL.createObjectURL(blob)
-                    setPdfPreviewUrl(prev => {
-                      if (prev) URL.revokeObjectURL(prev)
-                      return url
-                    })
-                  } catch (err) {
-                    console.log('MYDEBUG →', err)
-                    window.alert(err instanceof Error ? err.message : 'PDF preview failed')
-                  } finally {
-                    setPdfLoading(false)
-                  }
+                  void openPdfPreview(activeId)
                 }}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #d0d7de', cursor: 'pointer' }}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
               >
                 {pdfLoading ? 'Loading PDF…' : 'Preview PDF'}
               </button>
+              {pdfLoading ? (
+                <button
+                  type="button"
+                  onClick={() => cancelPdfPreview()}
+                  style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
+                >
+                  Cancel PDF
+                </button>
+              ) : null}
               <button
                 type="button"
                 onClick={() => exportClaimDocx(activeId, draft.title)}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #d0d7de', cursor: 'pointer' }}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
               >
                 Export DOCX
               </button>
@@ -272,23 +367,37 @@ export function ReportWriterTab() {
                     })
                   }
                 }}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid #cf222e', color: '#cf222e', cursor: 'pointer' }}
+                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-danger)', color: 'var(--app-danger)', cursor: 'pointer' }}
               >
                 Delete
               </button>
             </div>
 
+            <GeneratePrerequisitesBanner blockers={generateBlockers} generating={generating} />
+
             <PhotoAnalysisBanner
-              hasAddress={!!draft.property_metadata?.address?.trim()}
+              hasAddress={!!fullAddress.trim()}
               hasFolder={!!draft.property_metadata?.drive_photo_folder_id}
               counts={photoSync.counts}
               batchStatus={photoSync.batchStatus}
               syncing={photoSync.syncing}
+              retrying={photoSync.retrying}
+              cancelling={photoSync.cancelling}
               pollReconnecting={photoSync.pollReconnecting}
               pollError={photoSync.pollError}
+              onRetryStuck={() => void photoSync.retryStuck()}
+              onCancel={
+                photoSync.batchId && photoSync.analysisActive
+                  ? () => void photoSync.cancelAnalysis()
+                  : undefined
+              }
             />
 
-            <GenerationProgress state={genState} />
+            <GenerationProgress
+              state={genState}
+              onCancel={generating ? () => void handleCancelGeneration() : undefined}
+              cancelling={cancelling}
+            />
 
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 280px', gap: 20 }}>
               <div style={{ minWidth: 0 }}>
@@ -302,22 +411,37 @@ export function ReportWriterTab() {
                   photoSyncing={photoSync.syncing}
                   photoSyncError={photoSync.syncError}
                   photoCounts={photoSync.counts}
+                  onUploadBatchStarted={batchId => {
+                    photoSync.watchBatch(batchId)
+                    void photoSync.refreshCounts()
+                  }}
                   weatherLoading={weather.loading}
                   weatherError={weather.error}
+                  weatherOptions={weather.options}
                   onRefreshWeather={weather.refresh}
+                  onWeatherSelectionChange={weather.applySelectionPatch}
+                  propertyMapLoading={propertyMap.loading}
+                  propertyMapError={propertyMap.error}
+                  propertyMapPreview={propertyMap.preview}
+                  onRefreshPropertyMap={propertyMap.refresh}
+                  canGenerate={canGenerate}
+                  generating={generating}
+                  onGenerate={() => void handleGenerate()}
+                  generateTitle={generateTitle}
                 />
-                <hr style={{ margin: '20px 0', border: 'none', borderTop: '1px solid #d0d7de' }} />
+                <hr style={{ margin: '20px 0', border: 'none', borderTop: '1px solid var(--app-border)' }} />
                 <DraftEditor
                   claim={draft}
                   sections={activeReportType?.sections ?? []}
                   streamSections={genState.status !== 'idle' ? genState.sections : undefined}
                   onSectionChange={handleSectionChange}
                   onRegenerateSection={handleRegenerateSection}
+                  regenerateDisabled={generating}
                 />
               </div>
               <aside>
                 <SourcesPanel sources={sources} />
-                <hr style={{ margin: '16px 0', border: 'none', borderTop: '1px solid #d0d7de' }} />
+                <hr style={{ margin: '16px 0', border: 'none', borderTop: '1px solid var(--app-border)' }} />
                 <h3 style={{ fontSize: 14, margin: '0 0 8px' }}>Run history</h3>
                 <RunHistory runs={runsQuery.data ?? []} />
               </aside>
@@ -325,7 +449,7 @@ export function ReportWriterTab() {
           </>
         )}
       </div>
-      {pdfPreviewUrl ? (
+      {pdfModalOpen && pdfIframeUrl ? (
         <div
           role="dialog"
           aria-modal="true"
@@ -339,14 +463,11 @@ export function ReportWriterTab() {
             zIndex: 1000,
             padding: 24,
           }}
-          onClick={() => {
-            URL.revokeObjectURL(pdfPreviewUrl)
-            setPdfPreviewUrl(null)
-          }}
+          onClick={() => closePdfPreview()}
         >
           <div
             style={{
-              background: '#fff',
+              background: 'var(--app-bg)',
               borderRadius: 8,
               width: 'min(960px, 95vw)',
               height: 'min(90vh, 900px)',
@@ -356,20 +477,17 @@ export function ReportWriterTab() {
             }}
             onClick={e => e.stopPropagation()}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', borderBottom: '1px solid #d0d7de' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', padding: '10px 14px', borderBottom: '1px solid var(--app-border)' }}>
               <strong style={{ fontSize: 14 }}>Report preview</strong>
               <button
                 type="button"
-                onClick={() => {
-                  URL.revokeObjectURL(pdfPreviewUrl)
-                  setPdfPreviewUrl(null)
-                }}
+                onClick={() => closePdfPreview()}
                 style={{ border: 'none', background: 'transparent', cursor: 'pointer', fontSize: 18 }}
               >
                 ×
               </button>
             </div>
-            <iframe title="Report PDF preview" src={pdfPreviewUrl} style={{ flex: 1, border: 'none' }} />
+            <iframe title="Report PDF preview" src={pdfIframeUrl} style={{ flex: 1, border: 'none' }} />
           </div>
         </div>
       ) : null}

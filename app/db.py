@@ -12,9 +12,12 @@ import json
 from typing import TYPE_CHECKING, Any
 
 import psycopg2
+from psycopg2 import pool as psycopg2_pool
 from psycopg2.extras import Json
 from psycopg2 import extensions
 from pgvector.psycopg2 import register_vector
+
+from app.config import DATABASE_CONNECTION_KWARGS, DATABASE_URL
 
 if TYPE_CHECKING:
     from psycopg2.extensions import connection as PgConnection
@@ -57,6 +60,19 @@ def get_valid_conn(pool: Any) -> "PgConnection":
                 raise
             conn = pool.getconn()
     return conn  # unreachable
+
+
+def create_db_pool():
+    """Postgres pool (1–10 connections). Matches app.main pool settings."""
+    if DATABASE_CONNECTION_KWARGS:
+        conn_kwargs = dict(DATABASE_CONNECTION_KWARGS)
+        if "pooler.supabase.com" in conn_kwargs.get("host", "") and conn_kwargs.get("port") == 6543:
+            conn_kwargs["connection_factory"] = NoPrepareConnection
+        return psycopg2_pool.ThreadedConnectionPool(1, 10, **conn_kwargs)
+    kwargs: dict[str, Any] = {"minconn": 1, "maxconn": 10, "dsn": DATABASE_URL}
+    if "pooler.supabase.com" in DATABASE_URL and ":6543" in DATABASE_URL:
+        kwargs["connection_factory"] = NoPrepareConnection
+    return psycopg2_pool.ThreadedConnectionPool(**kwargs)
 
 
 def _ensure_pgvector(conn: PgConnection) -> None:
@@ -178,7 +194,55 @@ def create_db(conn: PgConnection) -> None:
                 ) THEN
                     ALTER TABLE documents ADD COLUMN embedding_model TEXT;
                 END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'storm_id'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN storm_id TEXT;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'storm_name'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN storm_name TEXT;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'storm_date_iso'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN storm_date_iso TEXT;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'address'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN address TEXT;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'latitude'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN latitude DOUBLE PRECISION;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'longitude'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN longitude DOUBLE PRECISION;
+                END IF;
             END $$;
+        """)
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_documents_storm_id ON documents(storm_id);")
+        cur.execute("""
+            CREATE INDEX IF NOT EXISTS idx_documents_storm_geo
+            ON documents(storm_id, latitude, longitude)
+            WHERE latitude IS NOT NULL AND longitude IS NOT NULL;
         """)
         cur.execute("""
             DO $$
@@ -219,6 +283,7 @@ def create_db(conn: PgConnection) -> None:
                 succeeded INT NOT NULL DEFAULT 0,
                 failed INT NOT NULL DEFAULT 0,
                 skipped INT NOT NULL DEFAULT 0,
+                cancelled INT NOT NULL DEFAULT 0,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
             )
@@ -241,6 +306,17 @@ def create_db(conn: PgConnection) -> None:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status_created ON ingest_jobs(status, created_at);"
         )
+        cur.execute("""
+            DO $$ BEGIN
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'ingest_batches'
+                      AND column_name = 'cancelled'
+                ) THEN
+                    ALTER TABLE ingest_batches ADD COLUMN cancelled INT NOT NULL DEFAULT 0;
+                END IF;
+            END $$;
+        """)
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_ingest_jobs_batch ON ingest_jobs(batch_id);"
         )
@@ -468,6 +544,164 @@ def get_document_full_text(conn: PgConnection, doc_id: str) -> str | None:
         return row[0] if row else None
     finally:
         cur.close()
+
+
+def get_document_breadcrumb_fields(
+    conn: PgConnection, doc_id: str
+) -> tuple[str | None, str | None, str | None]:
+    """Return (title, source, source_filename) for document breadcrumb prefixes."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT title, source, source_filename FROM documents WHERE doc_id = %s",
+            (doc_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None, None, None
+        return row[0], row[1], row[2]
+    finally:
+        cur.close()
+
+
+def get_document_geo_storm_fields(
+    conn: PgConnection, doc_id: str
+) -> dict[str, str | float | None]:
+    """Return geo/storm metadata columns for a document."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT storm_id, storm_name, storm_date_iso, address, latitude, longitude
+            FROM documents WHERE doc_id = %s
+            """,
+            (doc_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return {
+                "storm_id": None,
+                "storm_name": None,
+                "storm_date_iso": None,
+                "address": None,
+                "latitude": None,
+                "longitude": None,
+            }
+        return {
+            "storm_id": row[0],
+            "storm_name": row[1],
+            "storm_date_iso": row[2],
+            "address": row[3],
+            "latitude": row[4],
+            "longitude": row[5],
+        }
+    finally:
+        cur.close()
+
+
+def update_document_geo_storm_metadata(
+    conn: PgConnection,
+    doc_id: str,
+    *,
+    storm_id: str | None = None,
+    storm_name: str | None = None,
+    storm_date_iso: str | None = None,
+    address: str | None = None,
+    latitude: float | None = None,
+    longitude: float | None = None,
+) -> None:
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE documents SET
+                storm_id = %s,
+                storm_name = %s,
+                storm_date_iso = %s,
+                address = %s,
+                latitude = %s,
+                longitude = %s
+            WHERE doc_id = %s
+            """,
+            (storm_id, storm_name, storm_date_iso, address, latitude, longitude, doc_id),
+        )
+    finally:
+        cur.close()
+
+
+def retrieve_nearby_storm_docs(
+    conn: PgConnection,
+    *,
+    storm_id: str,
+    latitude: float,
+    longitude: float,
+    limit: int = 10,
+    min_distance_mi: float = 0.1,
+) -> list[tuple[str, str | None, str | None, float]]:
+    """Return (doc_id, title, address, distance_mi) for same-storm docs sorted by distance."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT
+                doc_id,
+                title,
+                address,
+                (
+                    3958.8 * 2 * asin(sqrt(
+                        power(sin(radians(latitude - %s) / 2), 2)
+                        + cos(radians(%s)) * cos(radians(latitude))
+                          * power(sin(radians(longitude - %s) / 2), 2)
+                    ))
+                ) AS distance_mi
+            FROM documents
+            WHERE storm_id = %s
+              AND latitude IS NOT NULL
+              AND longitude IS NOT NULL
+            ORDER BY distance_mi ASC
+            LIMIT %s
+            """,
+            (latitude, latitude, longitude, storm_id, max(limit * 3, limit)),
+        )
+        rows = cur.fetchall()
+    finally:
+        cur.close()
+
+    out: list[tuple[str, str | None, str | None, float]] = []
+    for doc_id, title, address, distance_mi in rows:
+        dist = float(distance_mi) if distance_mi is not None else 9999.0
+        if dist < min_distance_mi:
+            continue
+        out.append((doc_id, title, address, dist))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def get_first_chunks_for_docs(
+    conn: PgConnection, doc_ids: list[str]
+) -> dict[str, tuple[str, str, str | None, str | None, str | None]]:
+    """Return doc_id -> (chunk_id, content, title, source, source_url) for chunk_index 0."""
+    if not doc_ids:
+        return {}
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT c.doc_id, c.chunk_id, c.content, d.title, d.source, d.source_url
+            FROM chunks c
+            JOIN documents d ON d.doc_id = c.doc_id
+            WHERE c.doc_id = ANY(%s) AND c.chunk_index = 0
+            """,
+            (doc_ids,),
+        )
+        rows = cur.fetchall()
+    finally:
+        cur.close()
+    return {
+        doc_id: (chunk_id, content, title, source, source_url)
+        for doc_id, chunk_id, content, title, source, source_url in rows
+    }
 
 
 def insert_chunk(
@@ -802,8 +1036,8 @@ def create_ingest_batch(conn: PgConnection, kind: str, total: int) -> str:
         cur.execute(
             """
             INSERT INTO ingest_batches (
-                kind, status, total, pending, running, succeeded, failed, skipped
-            ) VALUES (%s, 'pending', %s, %s, 0, 0, 0, 0)
+                kind, status, total, pending, running, succeeded, failed, skipped, cancelled
+            ) VALUES (%s, 'pending', %s, %s, 0, 0, 0, 0, 0)
             RETURNING id::text
             """,
             (kind, total, total),
@@ -900,6 +1134,62 @@ def finish_ingest_job(
         cur.close()
 
 
+def reclaim_stale_ingest_jobs(
+    conn: PgConnection,
+    *,
+    max_age_minutes: int | None = 15,
+    claim_id: str | None = None,
+) -> int:
+    """Reset orphaned running ingest jobs to pending. Returns number of jobs reclaimed."""
+    conditions = ["status = 'running'"]
+    params: list[Any] = []
+    if max_age_minutes is not None:
+        conditions.append("updated_at < now() - (%s * interval '1 minute')")
+        params.append(max_age_minutes)
+    if claim_id is not None:
+        conditions.append("payload->>'claim_id' = %s")
+        params.append(claim_id)
+    where = " AND ".join(conditions)
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            f"""
+            UPDATE ingest_jobs
+            SET status = 'pending', updated_at = now()
+            WHERE {where}
+            RETURNING batch_id::text
+            """,
+            params,
+        )
+        batch_ids = {row[0] for row in cur.fetchall()}
+        for batch_id in batch_ids:
+            refresh_batch_counts(conn, batch_id)
+        return cur.rowcount
+    finally:
+        cur.close()
+
+
+def has_active_vision_job(conn: PgConnection, image_id: str) -> bool:
+    """True when a pending or running claim_photo_vision job exists for image_id."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT EXISTS (
+                SELECT 1 FROM ingest_jobs
+                WHERE kind = %s
+                  AND status IN ('pending', 'running')
+                  AND payload->>'image_id' = %s
+            )
+            """,
+            (INGEST_JOB_KIND_CLAIM_PHOTO_VISION, image_id),
+        )
+        row = cur.fetchone()
+        return bool(row and row[0])
+    finally:
+        cur.close()
+
+
 def refresh_batch_counts(conn: PgConnection, batch_id: str) -> None:
     """Recompute batch counters and terminal status from child jobs."""
     cur = conn.cursor()
@@ -912,9 +1202,13 @@ def refresh_batch_counts(conn: PgConnection, batch_id: str) -> None:
                 succeeded = sub.succeeded,
                 failed = sub.failed,
                 skipped = sub.skipped,
+                cancelled = sub.cancelled,
                 status = CASE
                     WHEN sub.running > 0 OR sub.pending > 0 THEN
-                        CASE WHEN sub.running > 0 THEN 'running' ELSE 'pending' END
+                        CASE WHEN b.status = 'cancelled' THEN 'cancelled'
+                             WHEN sub.running > 0 THEN 'running'
+                             ELSE 'pending' END
+                    WHEN sub.cancelled > 0 THEN 'cancelled'
                     WHEN sub.failed > 0 AND sub.succeeded = 0 AND sub.skipped = 0 THEN 'failed'
                     ELSE 'completed'
                 END,
@@ -925,7 +1219,8 @@ def refresh_batch_counts(conn: PgConnection, batch_id: str) -> None:
                     COUNT(*) FILTER (WHERE status = 'running') AS running,
                     COUNT(*) FILTER (WHERE status = 'succeeded') AS succeeded,
                     COUNT(*) FILTER (WHERE status = 'failed') AS failed,
-                    COUNT(*) FILTER (WHERE status = 'skipped') AS skipped
+                    COUNT(*) FILTER (WHERE status = 'skipped') AS skipped,
+                    COUNT(*) FILTER (WHERE status = 'cancelled') AS cancelled
                 FROM ingest_jobs
                 WHERE batch_id = %s::uuid
             ) sub
@@ -937,13 +1232,58 @@ def refresh_batch_counts(conn: PgConnection, batch_id: str) -> None:
         cur.close()
 
 
+def get_ingest_job_status(conn: PgConnection, job_id: str) -> str | None:
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT status FROM ingest_jobs WHERE id = %s::uuid", (job_id,))
+        row = cur.fetchone()
+        return row[0] if row else None
+    finally:
+        cur.close()
+
+
+def is_ingest_batch_cancelled(conn: PgConnection, batch_id: str) -> bool:
+    """True when user cancelled this batch (pending jobs cleared; may still be winding down)."""
+    batch = get_ingest_batch(conn, batch_id)
+    if not batch:
+        return False
+    return batch["status"] == "cancelled" or batch.get("cancelled", 0) > 0
+
+
+def cancel_ingest_batch(conn: PgConnection, batch_id: str) -> int:
+    """Cancel all pending jobs in a batch. Returns number of jobs cancelled."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE ingest_jobs
+            SET status = 'cancelled', updated_at = now()
+            WHERE batch_id = %s::uuid AND status = 'pending'
+            """,
+            (batch_id,),
+        )
+        cancelled_count = cur.rowcount
+        cur.execute(
+            """
+            UPDATE ingest_batches
+            SET status = 'cancelled', updated_at = now()
+            WHERE id = %s::uuid
+            """,
+            (batch_id,),
+        )
+    finally:
+        cur.close()
+    refresh_batch_counts(conn, batch_id)
+    return cancelled_count
+
+
 def get_ingest_batch(conn: PgConnection, batch_id: str) -> dict[str, Any] | None:
     cur = conn.cursor()
     try:
         cur.execute(
             """
             SELECT id::text, kind, status, total, pending, running, succeeded, failed, skipped,
-                   created_at, updated_at
+                   cancelled, created_at, updated_at
             FROM ingest_batches WHERE id = %s::uuid
             """,
             (batch_id,),
@@ -961,8 +1301,9 @@ def get_ingest_batch(conn: PgConnection, batch_id: str) -> dict[str, Any] | None
             "succeeded": row[6],
             "failed": row[7],
             "skipped": row[8],
-            "created_at": row[9],
-            "updated_at": row[10],
+            "cancelled": row[9],
+            "created_at": row[10],
+            "updated_at": row[11],
         }
     finally:
         cur.close()

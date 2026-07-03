@@ -1,20 +1,24 @@
 import { useState } from 'react'
 import type { Claim, PhotoAnalysisCounts, ReportTypeDefinition } from '../../types'
+import { AddressFields } from './AddressFields'
 import { PhotoFolderPanel } from './PhotoFolderPanel'
+import { PropertyMapPreview } from './PropertyMapPreview'
 import { StormPicker } from './StormPicker'
+import { WeatherPicker } from './WeatherPicker'
+import type { WeatherOptionsResponse, PropertyMapResponse } from '../../types'
 
 const inputStyle: React.CSSProperties = {
   width: '100%',
   boxSizing: 'border-box',
   padding: 8,
   borderRadius: 6,
-  border: '1px solid #d0d7de',
+  border: '1px solid var(--app-border)',
 }
 
 const stepLegend: React.CSSProperties = {
   fontSize: 13,
   fontWeight: 600,
-  color: '#0969da',
+  color: 'var(--app-primary)',
   padding: '0 4px',
 }
 
@@ -28,12 +32,23 @@ export function ClaimForm({
   photoSyncing,
   photoSyncError,
   photoCounts,
+  onUploadBatchStarted,
   weatherLoading,
   weatherError,
+  weatherOptions,
   onRefreshWeather,
+  onWeatherSelectionChange,
+  propertyMapLoading,
+  propertyMapError,
+  propertyMapPreview,
+  onRefreshPropertyMap,
+  canGenerate = false,
+  generating = false,
+  onGenerate,
+  generateTitle,
 }: {
   claim: Claim
-  claimId: string
+  claimId: string | null
   reportTypes: ReportTypeDefinition[]
   typeLocked?: boolean
   onChange: (patch: Partial<Pick<Claim, 'title' | 'field_notes' | 'property_metadata'>>) => void
@@ -41,9 +56,20 @@ export function ClaimForm({
   photoSyncing: boolean
   photoSyncError: string | null
   photoCounts?: PhotoAnalysisCounts | null
+  onUploadBatchStarted?: (batchId: string) => void
   weatherLoading?: boolean
   weatherError?: string | null
+  weatherOptions?: WeatherOptionsResponse | null
   onRefreshWeather?: () => void
+  onWeatherSelectionChange?: (patch: Record<string, string>) => void
+  propertyMapLoading?: boolean
+  propertyMapError?: string | null
+  propertyMapPreview?: PropertyMapResponse | null
+  onRefreshPropertyMap?: () => void
+  canGenerate?: boolean
+  generating?: boolean
+  onGenerate?: () => void
+  generateTitle?: string
 }) {
   const meta = claim.property_metadata || {}
   const [stormCustom, setStormCustom] = useState(false)
@@ -54,6 +80,10 @@ export function ClaimForm({
     const next: Record<string, string> = {}
     if (base.report_type) next.report_type = base.report_type
     if (base.address) next.address = base.address
+    if (base.address2) next.address2 = base.address2
+    if (base.city) next.city = base.city
+    if (base.state) next.state = base.state
+    if (base.zip) next.zip = base.zip
     if (base.property_type) next.property_type = base.property_type
     if (base.drive_photo_folder_id) next.drive_photo_folder_id = base.drive_photo_folder_id
     if (base.drive_photo_folder_label) next.drive_photo_folder_label = base.drive_photo_folder_label
@@ -66,59 +96,73 @@ export function ClaimForm({
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-      <fieldset
+      <div
         style={{
-          border: '2px solid #0969da',
+          border: '2px solid var(--app-primary)',
           borderRadius: 8,
           padding: 14,
           margin: 0,
         }}
-        disabled={typeLocked}
       >
-        <legend style={stepLegend}>Step 1 — Property address</legend>
-        <p style={{ margin: '0 0 10px', fontSize: 13, color: '#57606a' }}>
-          Start here. We use the address to find the job&apos;s photo folder in Google Drive.
-        </p>
-        <label style={{ fontSize: 13, display: 'block' }}>
-          <span style={{ display: 'block', marginBottom: 4, fontWeight: 600 }}>Address</span>
-          <input
-            value={meta.address ?? ''}
-            onChange={e => updateMetadata({ address: e.target.value })}
-            placeholder="412 Gulfview Drive, Tampa, FL"
-            style={inputStyle}
+        <div style={stepLegend}>Step 1 — Property address</div>
+        <fieldset
+          style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}
+          disabled={typeLocked}
+        >
+          <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--app-text-muted)' }}>
+            Start here. We use the address to find the job&apos;s photo folder in Google Drive.
+          </p>
+          <AddressFields
+            value={{
+              address: meta.address,
+              address2: meta.address2,
+              city: meta.city,
+              state: meta.state,
+              zip: meta.zip,
+            }}
+            onChange={patch => updateMetadata(patch as Record<string, string>)}
+            disabled={typeLocked}
           />
-        </label>
-        <label style={{ fontSize: 13, display: 'block', marginTop: 10 }}>
-          <span style={{ display: 'block', marginBottom: 4, fontWeight: 600 }}>Title</span>
-          <input
-            value={claim.title}
-            onChange={e => onChange({ title: e.target.value })}
-            placeholder="Claim name or client reference"
-            style={inputStyle}
-          />
-        </label>
-      </fieldset>
+          <label style={{ fontSize: 13, display: 'block', marginTop: 10 }}>
+            <span style={{ display: 'block', marginBottom: 4, fontWeight: 600 }}>Title</span>
+            <input
+              value={claim.title}
+              onChange={e => onChange({ title: e.target.value })}
+              placeholder="Claim name or client reference"
+              style={inputStyle}
+            />
+          </label>
+        </fieldset>
+        <PropertyMapPreview
+          preview={propertyMapPreview ?? null}
+          loading={!!propertyMapLoading}
+          error={propertyMapError ?? null}
+          resolvedAddress={meta.property_map_resolved_address}
+          onRefresh={onRefreshPropertyMap ?? (() => {})}
+        />
+      </div>
 
       <PhotoFolderPanel
-        claimId={claimId}
+        claimId={claimId ?? ''}
         claim={claim}
         onMetadataChange={updateMetadata}
         onConfirmSync={onConfirmPhotoSync}
         syncing={photoSyncing}
         syncError={photoSyncError}
         photoCounts={photoCounts}
+        onUploadBatchStarted={onUploadBatchStarted}
       />
 
       <fieldset
         style={{
-          border: '1px solid #d0d7de',
+          border: '1px solid var(--app-border)',
           borderRadius: 6,
           padding: 12,
           margin: 0,
         }}
         disabled={typeLocked}
       >
-        <legend style={{ ...stepLegend, color: '#24292f' }}>Step 3 — Report type</legend>
+        <legend style={{ ...stepLegend, color: 'var(--app-text)' }}>Step 3 — Report type</legend>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           {reportTypes.map(type => (
             <label
@@ -141,7 +185,7 @@ export function ClaimForm({
               />
               <span>
                 <span style={{ fontWeight: 600 }}>{type.label}</span>
-                <span style={{ display: 'block', color: '#57606a', fontSize: 12, marginTop: 2 }}>
+                <span style={{ display: 'block', color: 'var(--app-text-muted)', fontSize: 12, marginTop: 2 }}>
                   {type.description}
                 </span>
               </span>
@@ -149,122 +193,32 @@ export function ClaimForm({
           ))}
         </div>
         {typeLocked ? (
-          <p style={{ margin: '8px 0 0', fontSize: 12, color: '#57606a' }}>
+          <p style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--app-text-muted)' }}>
             Report type is locked after generation.
           </p>
         ) : null}
         {!meta.report_type ? (
-          <p style={{ margin: '8px 0 0', fontSize: 12, color: '#9a6700' }}>
+          <p style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--app-warning)' }}>
             Select a report type before generating a draft.
           </p>
         ) : null}
       </fieldset>
       {selectedType ? (
-        <p style={{ margin: 0, fontSize: 12, color: '#57606a' }}>
+        <p style={{ margin: 0, fontSize: 12, color: 'var(--app-text-muted)' }}>
           {selectedType.sections.length} sections: {selectedType.sections.map(s => s.label).join(', ')}
         </p>
       ) : null}
 
       <fieldset
         style={{
-          border: '1px solid #d0d7de',
+          border: '1px solid var(--app-border)',
           borderRadius: 6,
           padding: 12,
           margin: 0,
         }}
         disabled={typeLocked}
       >
-        <legend style={{ ...stepLegend, color: '#24292f' }}>Step 4 — Storm &amp; property</legend>
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10, marginBottom: 10 }}>
-          <label style={{ fontSize: 13 }}>
-            <span style={{ display: 'block', marginBottom: 4 }}>Property type</span>
-            <input
-              value={meta.property_type ?? ''}
-              onChange={e => updateMetadata({ property_type: e.target.value })}
-              style={inputStyle}
-            />
-          </label>
-          {showManualDate ? (
-            <label style={{ fontSize: 13 }}>
-              <span style={{ display: 'block', marginBottom: 4 }}>Storm date</span>
-              <input
-                value={meta.storm_date ?? ''}
-                onChange={e => updateMetadata({ storm_date: e.target.value })}
-                placeholder="e.g. September 28, 2022"
-                style={inputStyle}
-              />
-            </label>
-          ) : (
-            <div />
-          )}
-        </div>
-        <div
-          style={{
-            marginTop: 10,
-            padding: 10,
-            borderRadius: 6,
-            background: '#f6f8fa',
-            border: '1px solid #d0d7de',
-            fontSize: 13,
-          }}
-        >
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-            <span style={{ fontWeight: 600 }}>Historical wind (Visual Crossing)</span>
-            {onRefreshWeather ? (
-              <button
-                type="button"
-                onClick={onRefreshWeather}
-                disabled={weatherLoading || typeLocked}
-                style={{
-                  padding: '4px 10px',
-                  borderRadius: 6,
-                  border: '1px solid #d0d7de',
-                  background: '#fff',
-                  cursor: weatherLoading || typeLocked ? 'not-allowed' : 'pointer',
-                  fontSize: 12,
-                }}
-              >
-                {weatherLoading ? 'Fetching…' : 'Refresh weather'}
-              </button>
-            ) : null}
-          </div>
-          {weatherLoading ? (
-            <p style={{ margin: '8px 0 0', color: '#57606a' }}>Loading wind speeds for this address and date…</p>
-          ) : meta.wind_speed_mph || meta.wind_gust_mph ? (
-            <div style={{ marginTop: 8, color: '#24292f' }}>
-              {meta.wind_speed_mph ? (
-                <p style={{ margin: '0 0 4px' }}>
-                  Sustained wind: <strong>{meta.wind_speed_mph} mph</strong>
-                </p>
-              ) : null}
-              {meta.wind_gust_mph ? (
-                <p style={{ margin: '0 0 4px' }}>
-                  Wind gusts: <strong>{meta.wind_gust_mph} mph</strong>
-                </p>
-              ) : null}
-              {meta.weather_stations ? (
-                <p style={{ margin: '0 0 4px', color: '#57606a' }}>Stations: {meta.weather_stations}</p>
-              ) : null}
-              {meta.weather_resolved_address ? (
-                <p style={{ margin: '0 0 4px', color: '#57606a' }}>
-                  Resolved: {meta.weather_resolved_address}
-                </p>
-              ) : null}
-              {meta.weather_fetched_at ? (
-                <p style={{ margin: 0, fontSize: 12, color: '#57606a' }}>
-                  Fetched {new Date(meta.weather_fetched_at).toLocaleString()}
-                </p>
-              ) : null}
-            </div>
-          ) : (
-            <p style={{ margin: '8px 0 0', color: '#57606a' }}>
-              Enter address and storm date to auto-fetch wind speeds for the weather section.
-            </p>
-          )}
-          {weatherError ? (
-            <p style={{ margin: '8px 0 0', color: '#cf222e', fontSize: 12 }}>{weatherError}</p>
-          ) : null}
-        </div>
+        <legend style={{ ...stepLegend, color: 'var(--app-text)' }}>Step 4 — Storm &amp; property</legend>
         <StormPicker
           stormId={meta.storm_id}
           customMode={stormCustom}
@@ -290,10 +244,38 @@ export function ClaimForm({
             onChange({ property_metadata: keepBaseFields(meta) })
           }}
         />
+        {showManualDate ? (
+          <label style={{ fontSize: 13, display: 'block', marginTop: 10 }}>
+            <span style={{ display: 'block', marginBottom: 4 }}>Storm date</span>
+            <input
+              value={meta.storm_date ?? ''}
+              onChange={e => updateMetadata({ storm_date: e.target.value })}
+              placeholder="e.g. September 28, 2022"
+              style={inputStyle}
+            />
+          </label>
+        ) : null}
+        <label style={{ fontSize: 13, display: 'block', marginTop: 10 }}>
+          <span style={{ display: 'block', marginBottom: 4 }}>Property type</span>
+          <input
+            value={meta.property_type ?? ''}
+            onChange={e => updateMetadata({ property_type: e.target.value })}
+            style={inputStyle}
+          />
+        </label>
+        <WeatherPicker
+          options={weatherOptions ?? null}
+          metadata={meta}
+          loading={!!weatherLoading}
+          error={weatherError ?? null}
+          disabled={typeLocked}
+          onRefresh={onRefreshWeather ?? (() => {})}
+          onSelectionChange={onWeatherSelectionChange ?? (() => {})}
+        />
       </fieldset>
 
       <label style={{ fontSize: 13 }}>
-        <span style={{ display: 'block', marginBottom: 4, fontWeight: 600, color: '#0969da' }}>
+        <span style={{ display: 'block', marginBottom: 4, fontWeight: 600, color: 'var(--app-primary)' }}>
           Step 5 — Field notes
         </span>
         <textarea
@@ -307,7 +289,49 @@ export function ClaimForm({
             resize: 'vertical',
           }}
         />
+        {!claim.field_notes.trim() ? (
+          <p style={{ margin: '8px 0 0', fontSize: 12, color: 'var(--app-warning)' }}>
+            Add field notes before generating a draft.
+          </p>
+        ) : null}
       </label>
+
+      <div
+        style={{
+          marginTop: 4,
+          padding: '16px 14px',
+          borderTop: '2px solid var(--app-border)',
+          borderRadius: 8,
+          background: 'var(--app-bg-subtle, rgba(0, 0, 0, 0.02))',
+        }}
+      >
+        <h3 style={{ margin: '0 0 6px', fontSize: 14, color: 'var(--app-primary)' }}>Report sections</h3>
+        <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--app-text-muted)', lineHeight: 1.5 }}>
+          The sections below are your report draft. Generate them from the steps above, then edit anything you like.
+          Generating or regenerating will not overwrite text you have edited.
+        </p>
+        {onGenerate ? (
+          <button
+            type="button"
+            onClick={onGenerate}
+            disabled={generating || !canGenerate}
+            title={generateTitle}
+            style={{
+              padding: '8px 16px',
+              borderRadius: 6,
+              border: 'none',
+              background: 'var(--app-primary)',
+              color: 'var(--app-on-primary)',
+              cursor: generating || !canGenerate ? 'not-allowed' : 'pointer',
+              opacity: generating || !canGenerate ? 0.6 : 1,
+              fontSize: 13,
+              fontWeight: 600,
+            }}
+          >
+            {generating ? 'Generating…' : 'Generate draft'}
+          </button>
+        ) : null}
+      </div>
     </div>
   )
 }

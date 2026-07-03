@@ -10,7 +10,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from app.auth import get_current_user
 from app.config import GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID, GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL
-from app.db import get_ingest_batch, get_ingest_batch_errors, get_valid_conn
+from app.db import cancel_ingest_batch, get_ingest_batch, get_ingest_batch_errors, get_valid_conn
 from app.drive_client import (
     DriveClientError,
     build_drive_folder_context,
@@ -18,6 +18,7 @@ from app.drive_client import (
     parse_drive_folder_id,
     resolve_drive_folder_id,
 )
+from app.geocode.nominatim import search_addresses
 from app.ingest_jobs import IngestBatchStatusResponse
 from app.report_writer.deps import ReportWriterDeps, reset_report_writer_deps, set_report_writer_deps
 from app.report_writer.export import draft_to_docx_bytes, draft_to_pdf_bytes
@@ -27,13 +28,19 @@ from app.report_writer.models import (
     ClaimResponse,
     ClaimUpdateRequest,
     ClaimsListResponse,
+    BatchCancelResponse,
+    CancelGenerationRequest,
+    AddressSuggestResponse,
+    AddressSuggestionModel,
     DriveFolderMatchResponse,
     GenerateRequest,
     GenerationRunResponse,
     GenerationRunsListResponse,
     PhotoAnalysisCountsResponse,
+    PhotoRetryStuckResponse,
     PhotoSyncRequest,
     PhotoSyncResponse,
+    PropertyMapResponse,
     RegenerateSectionRequest,
     ReportTypeModel,
     ReportTypeSectionModel,
@@ -41,10 +48,12 @@ from app.report_writer.models import (
     ResumeRequest,
     SectionResponse,
     SectionUpdateRequest,
-    WeatherResponse,
+    WeatherCandidateModel,
+    WeatherOptionsResponse,
 )
 from app.report_writer.queries import (
     claim_has_generated_sections,
+    cancel_generation_run_if_running,
     create_claim,
     create_generation_run,
     create_section_revision,
@@ -55,15 +64,25 @@ from app.report_writer.queries import (
     get_generation_run,
     insert_claim_image,
     list_claim_images,
+    reset_stuck_claim_photos,
     list_claims,
     list_generation_runs,
     update_claim,
 )
-from app.report_writer.photo_sync import claim_photo_analysis_counts, sync_claim_photos_from_drive
+from app.report_writer.photo_sync import (
+    claim_photo_analysis_counts,
+    enqueue_vision_jobs_for_claim,
+    sync_claim_photos_from_drive,
+)
+from app.report_writer.property_maps import (
+    _MAP_ATTRIBUTION,
+    fetch_property_maps,
+    property_map_metadata_from_result,
+)
 from app.report_writer.validation import normalize_report_type_metadata, validate_report_type_metadata
 from app.report_writer.sse import stream_graph_events
-from app.report_writer.storage import storage_path_for, write_claim_image
-from app.report_writer.weather import fetch_weather_for_location, parse_storm_date, weather_fetch_key
+from app.report_writer.storage import read_claim_image_bytes, storage_path_for, write_claim_image
+from app.report_writer.weather import fetch_weather_options, parse_storm_date, weather_fetch_key
 
 router = APIRouter(prefix="/report-writer", tags=["report-writer"])
 
@@ -115,6 +134,36 @@ async def _with_conn(request: Request, fn):
         pool.putconn(conn)
 
 
+async def _mark_run_cancelled(request: Request, claim_id: str, run_id: str, user_id: str) -> None:
+    def _cancel(conn):
+        cancel_generation_run_if_running(
+            conn,
+            claim_id=claim_id,
+            run_id=run_id,
+            user_id=user_id,
+        )
+
+    await _with_conn(request, _cancel)
+
+
+def _batch_status_response(batch: dict, errors: list[str]) -> IngestBatchStatusResponse:
+    return IngestBatchStatusResponse(
+        batch_id=batch["id"],
+        kind=batch["kind"],
+        status=batch["status"],
+        total=batch["total"],
+        pending=batch["pending"],
+        running=batch["running"],
+        succeeded=batch["succeeded"],
+        failed=batch["failed"],
+        skipped=batch["skipped"],
+        cancelled=batch.get("cancelled", 0),
+        errors=errors,
+        created_at=batch["created_at"],
+        updated_at=batch["updated_at"],
+    )
+
+
 @router.get("/drive/match-folder", response_model=DriveFolderMatchResponse)
 async def match_photo_folder(
     address: str = Query(..., min_length=3),
@@ -140,7 +189,30 @@ async def match_photo_folder(
     )
 
 
-@router.get("/weather", response_model=WeatherResponse)
+@router.get("/address/suggest", response_model=AddressSuggestResponse)
+async def suggest_address(
+    q: str = Query(..., min_length=3),
+    limit: int = Query(default=5, ge=1, le=10),
+    user_id: str = Depends(get_current_user),
+):
+    results = await search_addresses(q.strip(), limit=limit)
+    return AddressSuggestResponse(
+        suggestions=[
+            AddressSuggestionModel(
+                id=s.id,
+                label=s.label,
+                address=s.address,
+                address2=s.address2,
+                city=s.city,
+                state=s.state,
+                zip=s.zip,
+            )
+            for s in results
+        ]
+    )
+
+
+@router.get("/weather", response_model=WeatherOptionsResponse)
 async def get_claim_weather(
     address: str = Query(..., min_length=3),
     date: str = Query(..., min_length=4, description="Storm date (ISO or display format)"),
@@ -151,19 +223,141 @@ async def get_claim_weather(
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
-    snapshot = await fetch_weather_for_location(address.strip(), storm_date)
-    return WeatherResponse(
-        wind_speed_mph=snapshot.wind_speed_mph,
-        wind_gust_mph=snapshot.wind_gust_mph,
-        stations=snapshot.stations,
-        resolved_address=snapshot.resolved_address,
-        latitude=snapshot.latitude,
-        longitude=snapshot.longitude,
-        date_iso=snapshot.date_iso,
-        date_display=snapshot.date_display,
-        source=snapshot.source,
-        fetch_key=weather_fetch_key(address.strip(), snapshot.date_iso),
+    options = await fetch_weather_options(address.strip(), storm_date)
+    return WeatherOptionsResponse(
+        wind_speed_mph=options.wind_speed_mph,
+        wind_gust_mph=options.wind_gust_mph,
+        hail_size_in=options.hail_size_in,
+        precip_in=options.precip_in,
+        stations=options.stations,
+        resolved_address=options.resolved_address,
+        latitude=options.latitude,
+        longitude=options.longitude,
+        date_iso=options.date_iso,
+        date_display=options.date_display,
+        source=options.source,
+        fetch_key=options.fetch_key or weather_fetch_key(address.strip(), options.date_iso),
+        candidates=[
+            WeatherCandidateModel(
+                id=c.id,
+                metric=c.metric,
+                value=c.value,
+                unit=c.unit,
+                source=c.source,
+                label=c.label,
+                station=c.station,
+                distance_mi=c.distance_mi,
+                tier=c.tier,
+                recommended=c.recommended,
+                recommendation_reason=c.recommendation_reason,
+            )
+            for c in options.candidates
+        ],
+        selected=options.selected,
+        attribution=options.attribution,
     )
+
+
+def _property_map_urls(claim_id: str, *, satellite_path: str | None, roadmap_path: str | None) -> tuple[str | None, str | None]:
+    satellite_url = (
+        f"/report-writer/claims/{claim_id}/property-map/image?variant=satellite"
+        if satellite_path
+        else None
+    )
+    roadmap_url = (
+        f"/report-writer/claims/{claim_id}/property-map/image?variant=roadmap"
+        if roadmap_path
+        else None
+    )
+    return satellite_url, roadmap_url
+
+
+@router.get("/property-map", response_model=PropertyMapResponse)
+async def get_property_map(
+    request: Request,
+    address: str = Query(..., min_length=3),
+    claim_id: str | None = Query(default=None),
+    user_id: str = Depends(get_current_user),
+):
+    previous_meta: dict | None = None
+    if claim_id:
+
+        def _load(conn):
+            claim = get_claim(conn, claim_id, user_id)
+            if not claim:
+                return None
+            return claim.get("property_metadata") or {}
+
+        previous_meta = await _with_conn(request, _load)
+        if previous_meta is None:
+            raise HTTPException(status_code=404, detail="Claim not found")
+
+    result = await fetch_property_maps(
+        address.strip(),
+        user_id=user_id if claim_id else None,
+        claim_id=claim_id,
+        previous_meta=previous_meta,
+    )
+
+    if claim_id:
+        meta_patch = property_map_metadata_from_result(result)
+        merged = {**(previous_meta or {}), **meta_patch}
+
+        def _save(conn):
+            updated = update_claim(conn, claim_id, user_id, property_metadata=merged)
+            if not updated:
+                raise HTTPException(status_code=404, detail="Claim not found")
+            return updated
+
+        await _with_conn(request, _save)
+
+    satellite_url, roadmap_url = _property_map_urls(
+        claim_id or "",
+        satellite_path=result.satellite_path,
+        roadmap_path=result.roadmap_path,
+    )
+    return PropertyMapResponse(
+        resolved_address=result.resolved_address,
+        latitude=result.latitude,
+        longitude=result.longitude,
+        fetch_key=result.fetch_key,
+        satellite_url=satellite_url if claim_id else None,
+        roadmap_url=roadmap_url if claim_id else None,
+        property_map_satellite_path=result.satellite_path,
+        property_map_roadmap_path=result.roadmap_path,
+        satellite_preview=result.satellite_preview,
+        roadmap_preview=result.roadmap_preview,
+        attribution=[_MAP_ATTRIBUTION],
+    )
+
+
+@router.get("/claims/{claim_id}/property-map/image")
+async def get_property_map_image(
+    request: Request,
+    claim_id: str,
+    variant: str = Query(..., pattern="^(satellite|roadmap)$"),
+    user_id: str = Depends(get_current_user),
+):
+    def _load(conn):
+        claim = get_claim(conn, claim_id, user_id)
+        if not claim:
+            return None
+        meta = claim.get("property_metadata") or {}
+        path = (meta.get(f"property_map_{variant}_path") or "").strip()
+        if not path:
+            return None
+        return path
+
+    path = await _with_conn(request, _load)
+    if not path:
+        raise HTTPException(status_code=404, detail="Property map image not found")
+
+    try:
+        data = read_claim_image_bytes(path)
+    except OSError as e:
+        raise HTTPException(status_code=404, detail="Property map image not found") from e
+
+    return Response(content=data, media_type="image/jpeg")
 
 
 @router.get("/claims/{claim_id}/photos/analysis-counts", response_model=PhotoAnalysisCountsResponse)
@@ -230,6 +424,34 @@ async def sync_photos_from_drive(
     return PhotoSyncResponse(**result)
 
 
+@router.post("/claims/{claim_id}/photos/retry-stuck", response_model=PhotoRetryStuckResponse, status_code=202)
+async def retry_stuck_photos(
+    request: Request,
+    claim_id: str,
+    user_id: str = Depends(get_current_user),
+):
+    """Reset orphaned running/failed image rows and re-enqueue vision jobs."""
+
+    def _retry(conn):
+        reset = reset_stuck_claim_photos(conn, claim_id, user_id, max_age_minutes=None)
+        if reset is None:
+            return None
+        images = list_claim_images(conn, claim_id, user_id)
+        enqueue = enqueue_vision_jobs_for_claim(
+            conn,
+            claim_id=claim_id,
+            user_id=user_id,
+            images=images,
+            skip_active=True,
+        )
+        return {**reset, **enqueue}
+
+    result = await _with_conn(request, _retry)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Claim not found")
+    return PhotoRetryStuckResponse(**result)
+
+
 @router.get("/claims/{claim_id}/photos/batch/{batch_id}", response_model=IngestBatchStatusResponse)
 async def get_photo_batch_status(
     request: Request,
@@ -256,20 +478,38 @@ async def get_photo_batch_status(
     if not result:
         raise HTTPException(status_code=404, detail="Batch not found")
     batch, errors = result
-    return IngestBatchStatusResponse(
-        batch_id=batch["id"],
-        kind=batch["kind"],
-        status=batch["status"],
-        total=batch["total"],
-        pending=batch["pending"],
-        running=batch["running"],
-        succeeded=batch["succeeded"],
-        failed=batch["failed"],
-        skipped=batch["skipped"],
-        errors=errors,
-        created_at=batch["created_at"],
-        updated_at=batch["updated_at"],
-    )
+    return _batch_status_response(batch, errors)
+
+
+@router.post("/claims/{claim_id}/photos/batch/{batch_id}/cancel", response_model=BatchCancelResponse)
+async def cancel_photo_batch(
+    request: Request,
+    claim_id: str,
+    batch_id: str,
+    user_id: str = Depends(get_current_user),
+):
+    def _cancel(conn):
+        claim = get_claim(conn, claim_id, user_id)
+        if not claim:
+            return None
+        batch = get_ingest_batch(conn, batch_id)
+        if not batch or batch["kind"] != "claim_photo_sync":
+            return None
+        from app.db import get_ingest_batch_claim_context
+
+        ctx = get_ingest_batch_claim_context(conn, batch_id)
+        if not ctx or ctx.get("claim_id") != claim_id:
+            return None
+        if batch["status"] in ("completed", "failed", "cancelled"):
+            return batch.get("cancelled", 0)
+        cancelled_jobs = cancel_ingest_batch(conn, batch_id)
+        conn.commit()
+        return cancelled_jobs
+
+    result = await _with_conn(request, _cancel)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Batch not found")
+    return BatchCancelResponse(cancelled_jobs=result)
 
 
 @router.post("/claims", response_model=ClaimResponse)
@@ -444,16 +684,30 @@ async def generate_draft(
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
             return None
+        sections = get_claim_sections(conn, claim_id)
         run_id = create_generation_run(conn, claim_id=claim_id, user_id=user_id, thread_id=claim_id)
-        return claim, run_id
+        return claim, sections, run_id
 
     loaded = await _with_conn(request, _load)
     if not loaded:
         raise HTTPException(status_code=404, detail="Claim not found")
-    claim, run_id = loaded
+    claim, existing_sections, run_id = loaded
 
     validate_report_type_metadata(claim["property_metadata"], required=True)
     report_type = get_report_type(claim["property_metadata"])
+
+    section_state = {
+        k: {
+            "content": v.get("content", ""),
+            "status": "complete",
+            "sources": v.get("sources", []),
+            "origin": v.get("origin"),
+        }
+        for k, v in existing_sections.items()
+    }
+    for key, template in empty_sections_template(report_type=report_type).items():
+        if key not in section_state:
+            section_state[key] = template
 
     input_state = {
         "claim_id": claim_id,
@@ -463,7 +717,7 @@ async def generate_draft(
         "field_notes": claim["field_notes"],
         "property_metadata": claim["property_metadata"],
         "report_type": report_type,
-        "sections": empty_sections_template(report_type=report_type),
+        "sections": section_state,
         "image_analyses": [],
         "errors": [],
     }
@@ -482,6 +736,9 @@ async def generate_draft(
                 claim_id=claim_id,
             ):
                 yield frame
+        except asyncio.CancelledError:
+            await _mark_run_cancelled(request, claim_id, run_id, user_id)
+            raise
         finally:
             reset_report_writer_deps(token)
 
@@ -494,6 +751,25 @@ async def generate_draft(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/claims/{claim_id}/generate/cancel")
+async def cancel_generation(
+    request: Request,
+    claim_id: str,
+    body: CancelGenerationRequest,
+    user_id: str = Depends(get_current_user),
+):
+    def _cancel(conn):
+        return cancel_generation_run_if_running(
+            conn,
+            claim_id=claim_id,
+            run_id=body.run_id,
+            user_id=user_id,
+        )
+
+    cancelled = await _with_conn(request, _cancel)
+    return {"status": "cancelled" if cancelled else "not_running"}
 
 
 @router.post("/claims/{claim_id}/sections/{section_key}/regenerate")
@@ -563,6 +839,9 @@ async def regenerate_section(
                 claim_id=claim_id,
             ):
                 yield frame
+        except asyncio.CancelledError:
+            await _mark_run_cancelled(request, claim_id, run_id, user_id)
+            raise
         finally:
             reset_report_writer_deps(token)
 
@@ -687,7 +966,7 @@ async def upload_image(
         image_id = str(uuid.uuid4())
         path = storage_path_for(user_id, claim_id, image_id, filename)
         write_claim_image(path, data)
-        return insert_claim_image(
+        row = insert_claim_image(
             conn,
             claim_id=claim_id,
             user_id=user_id,
@@ -697,6 +976,14 @@ async def upload_image(
             size_bytes=len(data),
             sort_order=len(list_claim_images(conn, claim_id, user_id)),
         )
+        enqueue = enqueue_vision_jobs_for_claim(
+            conn,
+            claim_id=claim_id,
+            user_id=user_id,
+            images=[row],
+            skip_active=False,
+        )
+        return {**row, **enqueue}
 
     result = await _with_conn(request, _save)
     if not result:
@@ -741,8 +1028,13 @@ async def export_docx(
         raise HTTPException(status_code=404, detail="Claim not found")
     claim, sections, images = result
     export_title = report_type_def(get_report_type(claim["property_metadata"])).export_title
-    data = draft_to_docx_bytes(sections, title=claim["title"] or export_title, claim=claim, images=images)
-    filename = (claim["title"] or "report").replace(" ", "_")[:80] + ".docx"
+    title = claim["title"] or export_title
+
+    def _render_docx() -> bytes:
+        return draft_to_docx_bytes(sections, title=title, claim=claim, images=images)
+
+    data = await asyncio.to_thread(_render_docx)
+    filename = (title or "report").replace(" ", "_")[:80] + ".docx"
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
@@ -769,8 +1061,13 @@ async def export_pdf(
         raise HTTPException(status_code=404, detail="Claim not found")
     claim, sections, images = result
     export_title = report_type_def(get_report_type(claim["property_metadata"])).export_title
-    data = draft_to_pdf_bytes(sections, title=claim["title"] or export_title, claim=claim, images=images)
-    filename = (claim["title"] or "report").replace(" ", "_")[:80] + ".pdf"
+    title = claim["title"] or export_title
+
+    def _render_pdf() -> bytes:
+        return draft_to_pdf_bytes(sections, title=title, claim=claim, images=images)
+
+    data = await asyncio.to_thread(_render_pdf)
+    filename = (title or "report").replace(" ", "_")[:80] + ".pdf"
     return Response(
         content=data,
         media_type="application/pdf",

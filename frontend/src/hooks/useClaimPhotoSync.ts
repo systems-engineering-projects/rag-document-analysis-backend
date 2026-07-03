@@ -2,18 +2,20 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 
 import {
+  cancelPhotoBatch,
   getClaimPhotoBatchStatus,
   getPhotoAnalysisCounts,
+  retryStuckClaimPhotos,
   syncClaimPhotosFromDrive,
 } from '../api/reportWriter'
 import { isTransientHttpStatus } from '../lib/api'
 import type { IngestBatchStatusResponse, PhotoAnalysisCounts } from '../types'
 
 const POLL_MS = 2500
+const POLL_MS_MAX = 30000
 
 function isTransientPollError(err: unknown): boolean {
   if (err instanceof TypeError) {
-    // fetch network failure (offline, CORS blip, connection reset)
     return true
   }
   if (!(err instanceof Error)) return false
@@ -40,10 +42,14 @@ export function useClaimPhotoSync(claimId: string | null) {
   const [batchStatus, setBatchStatus] = useState<IngestBatchStatusResponse | null>(null)
   const [counts, setCounts] = useState<PhotoAnalysisCounts | null>(null)
   const [syncing, setSyncing] = useState(false)
+  const [retrying, setRetrying] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const [syncError, setSyncError] = useState<string | null>(null)
   const [pollReconnecting, setPollReconnecting] = useState(false)
   const [pollError, setPollError] = useState<string | null>(null)
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const pollTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pollDelayRef = useRef(POLL_MS)
+  const pollActiveRef = useRef(false)
 
   const refreshCounts = useCallback(async () => {
     if (!claimId) return
@@ -60,10 +66,12 @@ export function useClaimPhotoSync(claimId: string | null) {
   }, [claimId, refreshCounts])
 
   const stopPoll = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current)
-      pollRef.current = null
+    pollActiveRef.current = false
+    if (pollTimeoutRef.current) {
+      clearTimeout(pollTimeoutRef.current)
+      pollTimeoutRef.current = null
     }
+    pollDelayRef.current = POLL_MS
   }, [])
 
   const startPoll = useCallback(
@@ -71,36 +79,50 @@ export function useClaimPhotoSync(claimId: string | null) {
       stopPoll()
       setPollError(null)
       setPollReconnecting(false)
+      pollDelayRef.current = POLL_MS
+      pollActiveRef.current = true
 
       const tick = async () => {
-        if (!claimId) return
+        if (!pollActiveRef.current || !claimId) return
         try {
           const status = await getClaimPhotoBatchStatus(claimId, id)
           setBatchStatus(status)
           setPollReconnecting(false)
           setPollError(null)
+          pollDelayRef.current = POLL_MS
           await refreshCounts()
-          queryClient.invalidateQueries({ queryKey: ['claim-images', claimId] })
-          if (status.status === 'completed' || status.status === 'failed') {
+          if (
+            status.status === 'completed' ||
+            status.status === 'failed' ||
+            status.status === 'cancelled'
+          ) {
+            queryClient.invalidateQueries({ queryKey: ['claim-images', claimId] })
             stopPoll()
+            return
           }
         } catch (err) {
-          if (isTransientPollError(err)) {
+          const httpStatus = (err as { status?: number }).status
+          const transient =
+            isTransientPollError(err) ||
+            (typeof httpStatus === 'number' && isTransientStatusResponse(httpStatus))
+          if (transient) {
             setPollReconnecting(true)
+            pollDelayRef.current = Math.min(pollDelayRef.current * 2, POLL_MS_MAX)
+          } else {
+            stopPoll()
+            setPollReconnecting(false)
+            setPollError(err instanceof Error ? err.message : 'Photo status check failed')
             return
           }
-          const status = (err as { status?: number }).status
-          if (typeof status === 'number' && isTransientStatusResponse(status)) {
-            setPollReconnecting(true)
-            return
-          }
-          stopPoll()
-          setPollReconnecting(false)
-          setPollError(err instanceof Error ? err.message : 'Photo status check failed')
+        }
+        if (pollActiveRef.current) {
+          pollTimeoutRef.current = setTimeout(() => {
+            void tick()
+          }, pollDelayRef.current)
         }
       }
+
       void tick()
-      pollRef.current = setInterval(tick, POLL_MS)
     },
     [claimId, queryClient, refreshCounts, stopPoll],
   )
@@ -130,15 +152,68 @@ export function useClaimPhotoSync(claimId: string | null) {
     [claimId, queryClient, refreshCounts, startPoll],
   )
 
+  const retryStuck = useCallback(async () => {
+    if (!claimId) return
+    setRetrying(true)
+    setSyncError(null)
+    setPollError(null)
+    try {
+      const res = await retryStuckClaimPhotos(claimId)
+      await refreshCounts()
+      queryClient.invalidateQueries({ queryKey: ['claim-images', claimId] })
+      if (res.batch_id) {
+        setBatchId(res.batch_id)
+        startPoll(res.batch_id)
+      }
+    } catch (err) {
+      setSyncError(err instanceof Error ? err.message : 'Retry failed')
+    } finally {
+      setRetrying(false)
+    }
+  }, [claimId, queryClient, refreshCounts, startPoll])
+
+  const cancelAnalysis = useCallback(async () => {
+    if (!claimId || !batchId) return
+    setCancelling(true)
+    try {
+      await cancelPhotoBatch(claimId, batchId)
+      stopPoll()
+      const status = await getClaimPhotoBatchStatus(claimId, batchId)
+      setBatchStatus(status)
+      await refreshCounts()
+      queryClient.invalidateQueries({ queryKey: ['claim-images', claimId] })
+    } catch (err) {
+      setPollError(err instanceof Error ? err.message : 'Cancel failed')
+    } finally {
+      setCancelling(false)
+    }
+  }, [batchId, claimId, queryClient, refreshCounts, stopPoll])
+
+  const analysisActive =
+    syncing ||
+    retrying ||
+    cancelling ||
+    pollReconnecting ||
+    (batchStatus != null &&
+      batchStatus.status !== 'completed' &&
+      batchStatus.status !== 'failed' &&
+      batchStatus.status !== 'cancelled')
+
   return {
     batchId,
     batchStatus,
     counts,
     syncing,
+    retrying,
+    cancelling,
+    analysisActive,
     syncError,
     pollReconnecting,
     pollError,
     startSync,
+    retryStuck,
+    cancelAnalysis,
     refreshCounts,
+    watchBatch: startPoll,
   }
 }

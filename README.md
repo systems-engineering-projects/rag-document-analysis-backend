@@ -50,6 +50,7 @@ Optional polish: add UI screenshots under [`docs/screenshots/`](docs/screenshots
 - **Access control**: Supabase JWT on protected routes, with **closed signup** via invite code or email allowlist and a password-reset flow
 - **Shared library**: All signed-in users see the same document set; list, filter, delete
 - **Drive workflow**: Team inbox via **`GOOGLE_DRIVE_DEFAULT_FOLDER_ID`**, with **Indexed / Not indexed / Stale** status badges; paste another folder URL to override
+- **Report Writer**: LangGraph workflow that drafts structured report sections from field notes, claim photos, and similar past reports — with the same pre-LLM relevance gate as Ask, SSE streaming, and optional human-in-the-loop before generation (`REPORT_WRITER_HITL`)
 
 Embeddings and LLM: **OpenAI** when `OPENAI_API_KEY` is set, otherwise **Ollama**. Auth: **Supabase JWT** on protected routes.
 
@@ -67,6 +68,7 @@ Embeddings and LLM: **OpenAI** when `OPENAI_API_KEY` is set, otherwise **Ollama*
 | Frontend         | React + Vite SPA (TanStack Query)                      |
 | Auth             | Supabase JWT                                           |
 | Drive            | Google Drive API (read-only OAuth)                     |
+| Report Writer    | LangGraph + Postgres checkpointer (SSE to SPA)         |
 | Deployment       | Docker, Render                                         |
 
 ---
@@ -91,6 +93,40 @@ flowchart TD
 2. Text extracted → `full_text` saved → chunked (paragraph-first default) → embedded
 3. Vectors stored in pgvector; retrieval filtered by active embedding model
 4. User question → hybrid retrieval (vector + lexical) → RRF fusion → relevance gate (cosine) → optional cross-encoder rerank → top-k chunks → grounded LLM response with citations
+
+### Report Writer (LangGraph)
+
+Structured draft generation for a claim runs as a **LangGraph** state machine (`app/report_writer/`). The graph checkpoints to Postgres (`AsyncPostgresSaver`) so runs can resume; progress streams to the SPA over SSE. Disabled in demo mode.
+
+```mermaid
+flowchart TD
+    START([START]) --> analyze_images[Analyze claim photos]
+    analyze_images --> normalize_inputs[Normalize field notes and metadata]
+    normalize_inputs --> retrieve_similar[Hybrid retrieval and rerank]
+    retrieve_similar --> gate{Relevance gate}
+
+    gate -->|no chunks or cosine below threshold| refuse[Refuse with reason]
+    gate -->|retrieval passed| hitl{REPORT_WRITER_HITL?}
+
+    hitl -->|yes| pause[[Interrupt for human review]]
+    pause --> generate_sections[Generate sections via LLM]
+    hitl -->|no| generate_sections
+
+    generate_sections --> validate_draft[Validate draft faithfulness]
+    validate_draft --> persist_draft[Persist draft or refusal]
+    refuse --> persist_draft
+    persist_draft --> END([END])
+```
+
+1. **Analyze photos** — load cached vision analyses; analyze uncached uploads inline (Drive photos via background worker).
+2. **Normalize** — build retrieval query from field notes, property metadata, and image observations.
+3. **Retrieve** — same hybrid RAG stack as Ask, scoped by report type.
+4. **Gate** — refuse before any section generation if retrieval is empty or `best_cosine < RAG_MIN_RELEVANCE_SCORE` (same threshold as Ask).
+5. **Generate** — stream section drafts with source citations; optional HITL pause before this step.
+6. **Validate** — lightweight LLM faithfulness check on the assembled draft.
+7. **Persist** — save completed draft or refusal to the claim run.
+
+**Section regeneration** uses a shorter subgraph (normalize → retrieve → generate → validate → persist) without the photo-analysis or relevance-gate branches.
 
 ### Concurrency model
 
@@ -142,12 +178,29 @@ uvicorn app.main:app --reload
 
 ### Deploy (Render)
 
-Deployed on Render from the [Dockerfile](Dockerfile); [render.yaml](render.yaml) is a [Blueprint](https://render.com/docs/blueprint-spec) that codifies the deploy settings:
+Deployed on Render from the [Dockerfile](Dockerfile); [render.yaml](render.yaml) defines a **single web service** (API + in-process photo worker). No extra worker service required.
 
-- **Health check** → `/health/ready`, which returns 503 until both Postgres is reachable and the cross-encoder reranker has finished warming up, so Render holds traffic off the instance until the model is loaded (instead of loading it on the request path).
-- **`RERANK_ENABLED=1`** plus **`HF_HOME` / `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE`** mirror the Dockerfile, which bakes the reranker model into the image so cold starts never re-download it.
-- Secrets (`DATABASE_URL`, `OPENAI_API_KEY`, `SUPABASE_*`, `GOOGLE_*`, …) use `sync: false` — managed in the Render dashboard, never in git, and untouched by a blueprint sync.
-- Instance plan/memory is intentionally not pinned in the blueprint; size it in the dashboard (the reranker needs real RAM headroom).
+| Setting | Default | Purpose |
+|---------|---------|---------|
+| `RERANK_ENABLED=0` | On | Saves ~100MB RAM; avoids reranker warm-up 503s on small instances |
+| `INGEST_WORKER_ENABLED=1` | On | Processes photo vision jobs in the same process (no +$7 worker) |
+
+**Optional:** a separate [`rag-ingest-worker`](docs/render-worker-setup.md) isolates OOM from the API (~$7/mo on Render) — only needed for large photo batches on tiny instances.
+
+**Health check** → `/health/ready` (Postgres when reranker disabled).
+
+Secrets (`DATABASE_URL`, `OPENAI_API_KEY`, `SUPABASE_*`, `GOOGLE_*`, …) use `sync: false` — managed in the Render dashboard.
+
+**Worker setup checklist:** [docs/render-worker-setup.md](docs/render-worker-setup.md)
+
+#### Stuck photo analysis (ops)
+
+If the UI shows “Analyzing photos…” for hours after a server restart/OOM:
+
+1. Click **Retry stuck photos** in Report Writer (calls `POST /report-writer/claims/{id}/photos/retry-stuck`).
+2. Or run the SQL in [setup.md](setup.md#stuck-photo-analysis) in Supabase SQL Editor, then **Confirm & start analysis** once.
+
+The ingest worker reclaims ingest jobs stuck in `running` for **`STALE_JOB_MINUTES`** (default 15) on startup and every 10 minutes.
 
 ---
 
@@ -173,6 +226,7 @@ After sign-in:
 | Tab | Purpose |
 |-----|---------|
 | **Ask** | Chat over the shared library with source citations |
+| **Report Writer** | Claim workspace — field notes, photos, LangGraph draft generation with SSE progress |
 | **Documents** | Index table, PDF upload, search, delete |
 | **Google Drive** | Team inbox (env default); list Docs/PDF/DOCX; status badges; ingest selected files |
 
@@ -185,7 +239,7 @@ Interactive docs: **http://localhost:8000/docs** when the server is running.
 | Route | Notes |
 |-------|--------|
 | `GET /health` | Liveness (process up) |
-| `GET /health/ready` | Readiness (Postgres + reranker warm-up) — wired to Render's health check; returns 503 until the cross-encoder is loaded so traffic isn't routed mid-warm-up |
+| `GET /health/ready` | Readiness (Postgres; reranker warm-up when `RERANK_ENABLED=1`) — Render health check |
 | `GET /documents` | Shared library listing |
 | `POST /documents/{doc_id}/reindex` | Re-chunk/re-embed from stored `full_text` |
 | `GET /drive/files` | Drive folder list + `index_status` / `summary` |
@@ -223,6 +277,7 @@ This project demonstrates full-cycle applied AI engineering: business problem �
 ## 📋 Project Structure
 
 - `/app` — Core FastAPI RAG logic (ingestion, chunking, retrieval, reranking, generation)
+- `/app/report_writer` — LangGraph workflow for structured claim drafts (nodes, SSE adapter, Postgres checkpointer)
 - `/frontend` — React + Vite SPA
 - `/tests` — Unit/integration suite + the opt-in faithfulness eval harness (`tests/eval/`)
 - [build-prompts.md](build-prompts.md) — Prompt engineering & grounding strategy
@@ -241,7 +296,7 @@ This project demonstrates full-cycle applied AI engineering: business problem �
 
 ## 📬 Contact
 
-**Rebecca Clarke** — [LinkedIn](https://www.linkedin.com/in/rclarke009/) · [Email](mailto:rclarke.dev@gmail.com)
+For questions, open an issue in this repository.
 
 ## License
 

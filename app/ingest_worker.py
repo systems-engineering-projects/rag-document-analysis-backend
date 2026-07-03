@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
-from app.config import INGEST_WORKER_ENABLED
+from app.config import INGEST_WORKER_ENABLED, STALE_JOB_MINUTES
 from app.db import (
     INGEST_JOB_KIND_CLAIM_PHOTO_VISION,
     INGEST_JOB_KIND_GOOGLE_DRIVE,
@@ -14,7 +15,10 @@ from app.db import (
     doc_exist,
     finish_ingest_job,
     get_document_index_by_doc_ids,
+    get_ingest_job_status,
     get_valid_conn,
+    is_ingest_batch_cancelled,
+    reclaim_stale_ingest_jobs,
     refresh_batch_counts,
 )
 from app.drive_client import (
@@ -26,7 +30,14 @@ from app.drive_client import (
 )
 from app.ingest_core import ingest_new_document, reingest_existing_document
 from app.models import ChunkingOptions, IngestResponse
-from app.report_writer.queries import get_claim, get_claim_image, update_image_analysis_status, update_image_vision_analysis
+from app.report_writer.queries import (
+    get_claim,
+    get_claim_image,
+    update_image_analysis_status,
+    update_image_storage_path,
+    update_image_vision_analysis,
+)
+from app.report_writer.storage import read_claim_image_bytes, storage_path_for, write_claim_image
 from app.report_writer.vision import analyze_image_bytes
 
 logger = logging.getLogger(__name__)
@@ -38,6 +49,18 @@ def _ingest_response_to_result(response: IngestResponse) -> dict[str, Any]:
     return response.model_dump()
 
 
+def _should_skip_cancelled_job(pool, job: dict[str, Any]) -> bool:
+    """True when the job or batch was cancelled before expensive work."""
+    conn = get_valid_conn(pool)
+    try:
+        status = get_ingest_job_status(conn, job["id"])
+        if status != "running":
+            return True
+        return is_ingest_batch_cancelled(conn, job["batch_id"])
+    finally:
+        pool.putconn(conn)
+
+
 async def process_google_drive_job(pool, job: dict[str, Any]) -> tuple[str, dict | None, str | None]:
     """
     Process one google_drive job. Returns (terminal_status, result_dict, error_message).
@@ -47,6 +70,9 @@ async def process_google_drive_job(pool, job: dict[str, Any]) -> tuple[str, dict
     payload = job["payload"] or {}
     drive_file_id = payload.get("drive_file_id") or doc_id
 
+    if _should_skip_cancelled_job(pool, job):
+        return "skipped", {"doc_id": doc_id, "reason": "batch_cancelled"}, None
+
     try:
         doc = await fetch_drive_file_async(drive_file_id)
     except DriveClientError as e:
@@ -54,6 +80,9 @@ async def process_google_drive_job(pool, job: dict[str, Any]) -> tuple[str, dict
 
     source_url = drive_source_url_for_mime(doc.doc_id, doc.mime_type)
     drive_modified = doc.source_modified_at
+
+    if _should_skip_cancelled_job(pool, job):
+        return "skipped", {"doc_id": doc_id, "reason": "batch_cancelled"}, None
 
     conn = get_valid_conn(pool)
     try:
@@ -101,7 +130,7 @@ async def process_claim_photo_vision_job(pool, job: dict[str, Any]) -> tuple[str
     claim_id = payload.get("claim_id")
     user_id = payload.get("user_id")
     image_id = payload.get("image_id")
-    drive_file_id = payload.get("drive_file_id") or job["doc_id"]
+    drive_file_id = payload.get("drive_file_id")
 
     if not claim_id or not user_id or not image_id:
         return "failed", None, "Missing claim_id, user_id, or image_id in payload"
@@ -122,13 +151,49 @@ async def process_claim_photo_vision_job(pool, job: dict[str, Any]) -> tuple[str
     finally:
         pool.putconn(conn)
 
+    if _should_skip_cancelled_job(pool, job):
+        conn_skip = get_valid_conn(pool)
+        try:
+            update_image_analysis_status(conn_skip, image_id, "pending")
+            conn_skip.commit()
+        finally:
+            pool.putconn(conn_skip)
+        return "skipped", {"image_id": image_id, "reason": "batch_cancelled"}, None
+
     try:
-        data, mime = await download_drive_file_bytes_async(drive_file_id, img.get("filename") or drive_file_id)
+        if drive_file_id:
+            data, mime = await download_drive_file_bytes_async(
+                drive_file_id,
+                img.get("filename") or drive_file_id,
+            )
+        else:
+            storage_path = img.get("storage_path")
+            if not storage_path:
+                return "failed", None, "Image has no drive_file_id or storage_path"
+            data = await asyncio.to_thread(read_claim_image_bytes, storage_path)
+            mime = img.get("content_type") or "image/jpeg"
+        if _should_skip_cancelled_job(pool, job):
+            conn_skip = get_valid_conn(pool)
+            try:
+                update_image_analysis_status(conn_skip, image_id, "pending")
+                conn_skip.commit()
+            finally:
+                pool.putconn(conn_skip)
+            return "skipped", {"image_id": image_id, "reason": "batch_cancelled"}, None
         result = await analyze_image_bytes(data, mime)
         result["image_id"] = image_id
 
         conn2 = get_valid_conn(pool)
         try:
+            if not img.get("storage_path"):
+                path = storage_path_for(
+                    user_id,
+                    claim_id,
+                    image_id,
+                    img.get("filename") or f"{image_id}.jpg",
+                )
+                write_claim_image(path, data)
+                update_image_storage_path(conn2, image_id, path, len(data))
             update_image_vision_analysis(conn2, image_id, result)
             conn2.commit()
         finally:
@@ -172,9 +237,30 @@ async def ingest_worker_loop(pool) -> None:
         logger.info("Ingest worker disabled (INGEST_WORKER_ENABLED=0)")
         return
 
+    conn = get_valid_conn(pool)
+    try:
+        reclaimed = reclaim_stale_ingest_jobs(conn, max_age_minutes=STALE_JOB_MINUTES)
+        conn.commit()
+        if reclaimed:
+            logger.info("Reclaimed %s stale ingest job(s) on worker startup", reclaimed)
+    finally:
+        pool.putconn(conn)
+
     logger.info("Ingest worker started")
+    last_reclaim = time.monotonic()
     while True:
         try:
+            if time.monotonic() - last_reclaim >= 600:
+                conn_reclaim = get_valid_conn(pool)
+                try:
+                    reclaimed = reclaim_stale_ingest_jobs(conn_reclaim, max_age_minutes=STALE_JOB_MINUTES)
+                    conn_reclaim.commit()
+                    if reclaimed:
+                        logger.info("Reclaimed %s stale ingest job(s)", reclaimed)
+                finally:
+                    pool.putconn(conn_reclaim)
+                last_reclaim = time.monotonic()
+
             conn = get_valid_conn(pool)
             try:
                 job = claim_next_ingest_job(conn)

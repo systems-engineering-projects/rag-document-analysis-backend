@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
+from app.config import REPORT_EXPORT_DAMAGE_PHOTOS_ONLY, REPORT_EXPORT_MAX_PHOTOS
 from app.report_writer.boilerplate import (
     default_client_name,
     default_inspection_date,
@@ -14,10 +16,25 @@ from app.report_writer.boilerplate import (
     purpose_text,
     weather_text,
 )
+from app.geocode.address_format import report_address_lines
 from app.report_writer.constants import get_report_type, report_type_def, sections_for_type
-from app.report_writer.damage_detection import count_photo_stats, photo_review_summary
-from app.report_writer.image_utils import compress_image_bytes
+from app.report_writer.damage_detection import count_photo_stats, photo_review_summary, select_export_images
+from app.report_writer.image_utils import compress_image_bytes, image_emu_size
+from app.report_writer.property_maps import read_property_map_bytes
 from app.report_writer.storage import read_claim_image_bytes
+
+
+def _download_drive_image(img: dict) -> bytes | None:
+    drive_file_id = img.get("drive_file_id")
+    if not drive_file_id:
+        return None
+    try:
+        from app.drive_client import download_drive_file_bytes
+
+        data, _ = download_drive_file_bytes(drive_file_id, img.get("filename") or drive_file_id)
+        return data
+    except Exception:
+        return None
 
 
 def _read_image_bytes(img: dict) -> bytes | None:
@@ -26,17 +43,8 @@ def _read_image_bytes(img: dict) -> bytes | None:
         try:
             return read_claim_image_bytes(path)
         except OSError:
-            return None
-    drive_file_id = img.get("drive_file_id")
-    if drive_file_id:
-        try:
-            from app.drive_client import download_drive_file_bytes
-
-            data, _ = download_drive_file_bytes(drive_file_id, img.get("filename") or drive_file_id)
-            return data
-        except Exception:
-            return None
-    return None
+            pass
+    return _download_drive_image(img)
 
 
 @dataclass
@@ -73,18 +81,9 @@ class ReportDocument:
     engineering_letter_paragraphs: list[str]
     sections: list[ReportSection] = field(default_factory=list)
     photos: list[ReportPhoto] = field(default_factory=list)
-
-
-def _split_address(raw: str) -> tuple[str, str]:
-    raw = (raw or "").strip()
-    if not raw:
-        return "", ""
-    parts = [p.strip() for p in raw.split(",")]
-    if len(parts) >= 3:
-        return parts[0], ", ".join(parts[1:])
-    if len(parts) == 2:
-        return parts[0], parts[1]
-    return raw, ""
+    property_satellite: ReportPhoto | None = None
+    property_roadmap: ReportPhoto | None = None
+    property_map_attribution: str = "Map data © Google"
 
 
 def _photo_caption(vision: dict | None) -> str:
@@ -95,6 +94,15 @@ def _photo_caption(vision: dict | None) -> str:
     if cap and obs:
         return f"{cap} {obs}"
     return cap or obs or "Inspection photograph."
+
+
+def _load_property_map_photo(meta: dict, variant: str, caption: str) -> ReportPhoto | None:
+    raw = read_property_map_bytes(meta, variant)
+    if not raw:
+        return None
+    data, ext = compress_image_bytes(raw, max_dimension=1000, quality=80)
+    cx, cy = image_emu_size(data, width_inches=3.2, max_height_inches=3.0)
+    return ReportPhoto(data=data, caption=caption, file_extension=ext, cx=cx, cy=cy)
 
 
 def build_report_document(
@@ -109,9 +117,7 @@ def build_report_document(
     claim_id = str(claim.get("claim_id") or "")
     report_number = claim_id[:8].upper() if claim_id else "DRAFT"
     client = default_client_name(meta, title)
-    address_raw = (meta.get("address") or "").strip()
-    line1, line2 = _split_address(address_raw)
-    full_address = address_raw or "Unknown"
+    line1, line2, full_address = report_address_lines(meta)
     conclusion = (
         (sections.get("recommendations_conclusion") or {}).get("content")
         or (sections.get("conclusion") or {}).get("content")
@@ -125,13 +131,23 @@ def build_report_document(
             doc_sections.append(ReportSection(key=key, label=label.upper(), content=content))
 
     photos: list[ReportPhoto] = []
-    for img in images or []:
-        raw = _read_image_bytes(img)
+    img_list = select_export_images(
+        images or [],
+        max_photos=REPORT_EXPORT_MAX_PHOTOS,
+        damage_only=REPORT_EXPORT_DAMAGE_PHOTOS_ONLY,
+    )
+    if img_list:
+        workers = min(4, len(img_list))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            raw_bytes_list = list(pool.map(_read_image_bytes, img_list))
+    else:
+        raw_bytes_list = []
+
+    for img, raw in zip(img_list, raw_bytes_list):
         if not raw:
             continue
-        data, ext = compress_image_bytes(raw)
-        from app.report_writer.image_utils import image_emu_size
-
+        # Sized for ~3.5" embed in PDF/DOCX; keeps memory and render time down on large claims.
+        data, ext = compress_image_bytes(raw, max_dimension=800, quality=75)
         cx, cy = image_emu_size(data)
         photos.append(
             ReportPhoto(
@@ -150,12 +166,15 @@ def build_report_document(
         if summary:
             obs = f"{obs} {summary}"
 
+    property_satellite = _load_property_map_photo(meta, "satellite", "Satellite view of property location.")
+    property_roadmap = _load_property_map_photo(meta, "roadmap", "Property location within Florida.")
+
     return ReportDocument(
         title=title,
         claim_id=claim_id,
         report_number=report_number,
         client_name=client,
-        address_line1=line1 or address_raw,
+        address_line1=line1,
         address_line2=line2,
         full_address=full_address,
         inspection_date=default_inspection_date(meta),
@@ -167,4 +186,6 @@ def build_report_document(
         engineering_letter_paragraphs=engineering_letter_paragraphs(meta, line1 or address_raw, conclusion),
         sections=doc_sections,
         photos=photos,
+        property_satellite=property_satellite,
+        property_roadmap=property_roadmap,
     )

@@ -7,7 +7,9 @@ import type {
   ReportTypeDefinition,
   ReportWriterImage,
   SectionContent,
-  WeatherSnapshot,
+  WeatherOptionsResponse,
+  AddressSuggestion,
+  PropertyMapResponse,
 } from '../types'
 
 const BASE = '/report-writer'
@@ -99,11 +101,19 @@ export async function listClaimImages(claimId: string): Promise<ReportWriterImag
   return data.images
 }
 
-export async function fetchClaimWeather(address: string, date: string): Promise<WeatherSnapshot> {
+export async function fetchClaimWeather(address: string, date: string): Promise<WeatherOptionsResponse> {
   const q = new URLSearchParams({ address, date })
   const res = await apiFetch(`${BASE}/weather?${q}`)
   if (!res.ok) throw new Error(await readErrorDetail(res))
-  return res.json() as Promise<WeatherSnapshot>
+  return res.json() as Promise<WeatherOptionsResponse>
+}
+
+export async function fetchPropertyMap(address: string, claimId?: string): Promise<PropertyMapResponse> {
+  const q = new URLSearchParams({ address })
+  if (claimId) q.set('claim_id', claimId)
+  const res = await apiFetch(`${BASE}/property-map?${q}`)
+  if (!res.ok) throw new Error(await readErrorDetail(res))
+  return res.json() as Promise<PropertyMapResponse>
 }
 
 export async function matchDrivePhotoFolder(address: string) {
@@ -115,6 +125,14 @@ export async function matchDrivePhotoFolder(address: string) {
     suggested_id?: string | null
     jobs_root?: { id: string; display_path?: string } | null
   }>
+}
+
+export async function suggestAddresses(q: string): Promise<AddressSuggestion[]> {
+  const params = new URLSearchParams({ q })
+  const res = await apiFetch(`${BASE}/address/suggest?${params}`)
+  if (!res.ok) throw new Error(await readErrorDetail(res))
+  const data = (await res.json()) as { suggestions: AddressSuggestion[] }
+  return data.suggestions
 }
 
 export async function syncClaimPhotosFromDrive(claimId: string, folderId?: string) {
@@ -135,10 +153,46 @@ export async function syncClaimPhotosFromDrive(claimId: string, folderId?: strin
   }>
 }
 
+export async function retryStuckClaimPhotos(claimId: string) {
+  const res = await apiFetchRetry(
+    `${BASE}/claims/${claimId}/photos/retry-stuck`,
+    { method: 'POST', body: '{}' },
+    { retries: 4, baseDelayMs: 1500 },
+  )
+  if (!res.ok) throw new Error(await readErrorDetail(res))
+  return res.json() as Promise<{
+    reset_images: number
+    reclaimed_jobs: number
+    batch_id: string | null
+    enqueued: number
+    total: number
+    image_count: number
+    job_ids: string[]
+  }>
+}
+
 export async function getClaimPhotoBatchStatus(claimId: string, batchId: string) {
   const res = await apiFetchRetry(`${BASE}/claims/${claimId}/photos/batch/${batchId}`)
   if (!res.ok) throw new Error(await readErrorDetail(res))
   return res.json() as Promise<import('../types').IngestBatchStatusResponse>
+}
+
+export async function cancelPhotoBatch(claimId: string, batchId: string) {
+  const res = await apiFetch(`${BASE}/claims/${claimId}/photos/batch/${batchId}/cancel`, {
+    method: 'POST',
+    body: '{}',
+  })
+  if (!res.ok) throw new Error(await readErrorDetail(res))
+  return res.json() as Promise<{ status: string; cancelled_jobs: number }>
+}
+
+export async function cancelGenerationRun(claimId: string, runId: string) {
+  const res = await apiFetch(`${BASE}/claims/${claimId}/generate/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({ run_id: runId }),
+  })
+  if (!res.ok) throw new Error(await readErrorDetail(res))
+  return res.json() as Promise<{ status: string }>
 }
 
 export async function getPhotoAnalysisCounts(claimId: string) {
@@ -155,9 +209,15 @@ export function regenerateSectionStreamUrl(claimId: string, sectionKey: string):
   return `${apiOrigin()}/report-writer/claims/${claimId}/sections/${sectionKey}/regenerate`
 }
 
+/** Export endpoints can be slow (Drive photo fetch + render); retry transient gateway blips. */
+const EXPORT_FETCH_OPTS = { retries: 4, baseDelayMs: 1500 } as const
+
 export async function exportClaimDocx(claimId: string, title: string): Promise<void> {
-  const init = await getAuthFetchInit()
-  const res = await fetch(`${apiOrigin()}/report-writer/claims/${claimId}/export/docx`, init)
+  const res = await apiFetchRetry(
+    `${BASE}/claims/${claimId}/export/docx`,
+    { method: 'GET' },
+    EXPORT_FETCH_OPTS,
+  )
   if (!res.ok) throw new Error(await readErrorDetail(res))
   const blob = await res.blob()
   const url = URL.createObjectURL(blob)
@@ -168,11 +228,19 @@ export async function exportClaimDocx(claimId: string, title: string): Promise<v
   URL.revokeObjectURL(url)
 }
 
-export async function fetchClaimPdfBlob(claimId: string): Promise<Blob> {
-  const init = await getAuthFetchInit()
-  const res = await fetch(`${apiOrigin()}/report-writer/claims/${claimId}/export/pdf`, init)
+export async function fetchClaimPdfBlob(claimId: string, signal?: AbortSignal): Promise<Blob> {
+  const init = await getAuthFetchInit({ method: 'GET', signal })
+  const res = await apiFetchRetry(
+    `${BASE}/claims/${claimId}/export/pdf`,
+    init,
+    EXPORT_FETCH_OPTS,
+  )
   if (!res.ok) throw new Error(await readErrorDetail(res))
-  return res.blob()
+  const blob = await res.blob()
+  if (!(await blob.slice(0, 5).text()).startsWith('%PDF')) {
+    throw new Error('Export did not return a valid PDF (server may be overloaded — try again)')
+  }
+  return blob
 }
 
 export { getAuthFetchInit }

@@ -98,6 +98,16 @@ LLM_RATE_LIMIT_SECONDS = int(os.getenv("LLM_RATE_LIMIT_SECONDS", 60))
 HEALTH_DEEP_TIMEOUT = int(os.getenv("HEALTH_DEEP_TIMEOUT", "5"))
 # Ingest background worker (Postgres job queue)
 INGEST_WORKER_ENABLED = os.getenv("INGEST_WORKER_ENABLED", "1").strip().lower() in ("1", "true", "yes")
+# Reclaim ingest_jobs stuck in running after a crash/OOM (worker startup + periodic reclaim).
+STALE_JOB_MINUTES = int(os.getenv("STALE_JOB_MINUTES", "15"))
+
+# Report export (PDF/DOCX): cap embedded photos to avoid OOM/timeouts on small Render instances.
+REPORT_EXPORT_MAX_PHOTOS = max(0, int(os.getenv("REPORT_EXPORT_MAX_PHOTOS", "12")))
+REPORT_EXPORT_DAMAGE_PHOTOS_ONLY = os.getenv("REPORT_EXPORT_DAMAGE_PHOTOS_ONLY", "1").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 
 HEALTH_DEEP_CHECK_LLM = os.getenv("HEALTH_DEEP_CHECK_LLM", "").lower() in ("1", "true", "yes")
 
@@ -122,6 +132,7 @@ GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL = _google_env("GOOGLE_DRIVE_DEFAULT_FOLDER_LAB
 # Jobs root: parent folder of address-named job photo folders (Report Writer Step 1 lookup).
 GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID = _google_env("GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID")
 GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL = _google_env("GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL")
+GOOGLE_MAPS_API_KEY = _google_env("GOOGLE_MAPS_API_KEY")
 
 # Supabase Auth: verify JWTs and expose URL/anon key to frontend via GET /config
 # SUPABASE_JWT_SECRET must be Project Settings → API → JWT Secret (the symmetric secret used
@@ -164,7 +175,47 @@ RAG_SIMILARITY_ALERT_THRESHOLD: float | None = (
 # Visual Crossing Timeline API — historical wind for Report Writer weather section.
 VISUAL_CROSSING_API_KEY = os.getenv("VISUAL_CROSSING_API_KEY", "").strip()
 
+# Multi-source weather aggregation
+WEATHER_MAX_DISTANCE_MI = float(os.getenv("WEATHER_MAX_DISTANCE_MI", "50"))
+WEATHER_ENABLE_OPEN_METEO = os.getenv("WEATHER_ENABLE_OPEN_METEO", "true").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+OPEN_METEO_ATTRIBUTION = os.getenv(
+    "OPEN_METEO_ATTRIBUTION",
+    "Open-Meteo (CC BY 4.0)",
+).strip()
+
+# Nominatim (OpenStreetMap) address autocomplete — Report Writer Step 1.
+# Public API requires a valid User-Agent; see https://operations.osmfoundation.org/policies/nominatim/
+NOMINATIM_USER_AGENT = os.getenv(
+    "NOMINATIM_USER_AGENT",
+    "Verbiage/1.0 (local dev)",
+).strip()
+NOMINATIM_BASE_URL = os.getenv(
+    "NOMINATIM_BASE_URL",
+    "https://nominatim.openstreetmap.org",
+).strip().rstrip("/")
+
 # Cross-encoder reranking of the retrieved candidate pool before prompt assembly.
 # Off by default: loading the ~100MB CrossEncoder is undesirable in tests/CI. Enable
 # in deployment with RERANK_ENABLED=1.
 RERANK_ENABLED = os.getenv("RERANK_ENABLED", "").lower() in ("1", "true", "yes")
+
+# Demo deployment (separate Render service + Supabase). All demo-only behavior requires DEMO_MODE=1.
+DEMO_MODE = os.getenv("DEMO_MODE", "").strip().lower() in ("1", "true", "yes")
+DEMO_OPEN_SIGNUP = os.getenv("DEMO_OPEN_SIGNUP", "").strip().lower() in ("1", "true", "yes")
+DEMO_ANONYMOUS = os.getenv("DEMO_ANONYMOUS", "").strip().lower() in ("1", "true", "yes")
+DEMO_ASK_LIMIT = max(1, int(os.getenv("DEMO_ASK_LIMIT", "10")))
+DEMO_ASK_WINDOW_SECONDS = max(60, int(os.getenv("DEMO_ASK_WINDOW_SECONDS", "3600")))
+DEMO_SIGNUP_LIMIT = max(1, int(os.getenv("DEMO_SIGNUP_LIMIT", "5")))
+DEMO_SIGNUP_WINDOW_SECONDS = max(60, int(os.getenv("DEMO_SIGNUP_WINDOW_SECONDS", "3600")))
+DEMO_GATE_MESSAGE_TEMPLATE = os.getenv(
+    "DEMO_GATE_MESSAGE_TEMPLATE",
+    "{feature} is available in the full version. Contact us for details.",
+).strip()
+# Optional blocklist: set on the demo Render service to the prod Supabase project ref
+# (the segment in postgres.<ref> or https://<ref>.supabase.co). Demo startup fails if
+# DATABASE_URL points at this ref.
+PROD_SUPABASE_PROJECT_REF = os.getenv("PROD_SUPABASE_PROJECT_REF", "").strip().lower()

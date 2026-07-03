@@ -69,6 +69,16 @@ export interface DocumentsListResponse {
   documents: DocumentSummary[]
 }
 
+export interface SimilarTitleMatch {
+  doc_id: string
+  title?: string | null
+  score: number
+}
+
+export interface SimilarTitlesResponse {
+  matches: SimilarTitleMatch[]
+}
+
 export interface DriveFileMeta {
   id: string
   name?: string | null
@@ -114,7 +124,7 @@ export interface IngestBatchEnqueueResponse {
   job_ids: string[]
 }
 
-export type IngestBatchStatus = 'pending' | 'running' | 'completed' | 'failed'
+export type IngestBatchStatus = 'pending' | 'running' | 'completed' | 'failed' | 'cancelled'
 
 export interface IngestBatchStatusResponse {
   batch_id: string
@@ -126,6 +136,7 @@ export interface IngestBatchStatusResponse {
   succeeded: number
   failed: number
   skipped: number
+  cancelled?: number
   errors: string[]
   created_at?: string | null
   updated_at?: string | null
@@ -159,6 +170,10 @@ export interface SectionContent {
 export interface ClaimPropertyMetadata {
   report_type?: string
   address?: string
+  address2?: string
+  city?: string
+  state?: string
+  zip?: string
   property_type?: string
   storm_id?: string
   storm_name?: string
@@ -169,18 +184,51 @@ export interface ClaimPropertyMetadata {
   landfall_region?: string
   wind_speed_mph?: string
   wind_gust_mph?: string
+  hail_size_in?: string
   weather_stations?: string
   weather_resolved_address?: string
   weather_date_iso?: string
   weather_source?: string
   weather_fetched_at?: string
   weather_fetch_key?: string
+  weather_wind_speed_source?: string
+  weather_wind_gust_source?: string
+  weather_hail_source?: string
+  weather_custom_wind_speed?: string
+  weather_custom_wind_gust?: string
+  weather_custom_hail?: string
+  weather_candidates_json?: string
+  property_map_fetch_key?: string
+  property_map_resolved_address?: string
+  property_latitude?: string
+  property_longitude?: string
+  property_map_satellite_path?: string
+  property_map_roadmap_path?: string
+  property_map_fetched_at?: string
   [key: string]: string | undefined
 }
 
-export interface WeatherSnapshot {
+export type WeatherMetric = 'wind_speed' | 'wind_gust' | 'hail_size' | 'precip'
+
+export interface WeatherCandidate {
+  id: string
+  metric: WeatherMetric
+  value: number
+  unit: string
+  source: string
+  label: string
+  station?: string | null
+  distance_mi?: number | null
+  tier: number
+  recommended?: boolean
+  recommendation_reason?: string | null
+}
+
+export interface WeatherOptionsResponse {
   wind_speed_mph: number | null
   wind_gust_mph: number | null
+  hail_size_in: number | null
+  precip_in?: number | null
   stations: string[]
   resolved_address: string
   latitude: number | null
@@ -189,6 +237,26 @@ export interface WeatherSnapshot {
   date_display: string
   source: string
   fetch_key: string
+  candidates: WeatherCandidate[]
+  selected: Record<string, string>
+  attribution: string[]
+}
+
+/** @deprecated Use WeatherOptionsResponse */
+export type WeatherSnapshot = WeatherOptionsResponse
+
+export interface PropertyMapResponse {
+  resolved_address: string
+  latitude: number | null
+  longitude: number | null
+  fetch_key: string
+  satellite_url?: string | null
+  roadmap_url?: string | null
+  property_map_satellite_path?: string | null
+  property_map_roadmap_path?: string | null
+  satellite_preview: string
+  roadmap_preview: string
+  attribution: string[]
 }
 
 export interface ReportTypeSection {
@@ -250,6 +318,10 @@ export interface ReportWriterImage {
   vision_analysis?: Record<string, unknown> | null
   analysis_status?: string | null
   sort_order?: number
+  /** Present after upload when a background vision job was enqueued */
+  batch_id?: string | null
+  enqueued?: number
+  job_ids?: string[]
 }
 
 export interface DriveFolderMatch {
@@ -257,6 +329,16 @@ export interface DriveFolderMatch {
   name: string
   score: number
   source_url: string
+}
+
+export interface AddressSuggestion {
+  id: string
+  label: string
+  address: string
+  address2?: string
+  city?: string
+  state?: string
+  zip?: string
 }
 
 export interface PhotoAnalysisCounts {
@@ -278,7 +360,7 @@ export interface GenerationState {
   runId: string | null
   claimId: string | null
   activeNode: string | null
-  status: 'idle' | 'running' | 'complete' | 'refused' | 'error'
+  status: 'idle' | 'running' | 'complete' | 'refused' | 'error' | 'cancelled'
   refusalReason: string | null
   retrievedSources: ReportWriterSource[]
   sections: Record<string, GenerationSectionState>

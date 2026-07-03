@@ -286,6 +286,34 @@ def finish_generation_run(
         cur.close()
 
 
+def cancel_generation_run_if_running(
+    conn,
+    *,
+    claim_id: str,
+    run_id: str,
+    user_id: str,
+) -> bool:
+    """Mark a running generation run cancelled and reset claim to draft. Returns True if cancelled."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT r.status FROM report_generation_runs r
+            JOIN report_claims c ON c.claim_id = r.claim_id
+            WHERE r.run_id = %s::uuid AND r.claim_id = %s::uuid AND c.user_id = %s
+            """,
+            (run_id, claim_id, user_id),
+        )
+        row = cur.fetchone()
+        if not row or row[0] != "running":
+            return False
+        finish_generation_run(conn, run_id, status="cancelled")
+        set_claim_status_after_run(conn, claim_id, "draft")
+        return True
+    finally:
+        cur.close()
+
+
 def set_claim_status_after_run(conn, claim_id: str, status: str) -> None:
     cur = conn.cursor()
     try:
@@ -520,6 +548,68 @@ def upsert_drive_claim_image(
         return _image_row_to_dict(row)
     finally:
         cur.close()
+
+
+def update_image_storage_path(
+    conn,
+    image_id: str,
+    storage_path: str,
+    size_bytes: int,
+) -> None:
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE report_claim_images
+            SET storage_path = %s, size_bytes = %s
+            WHERE image_id = %s::uuid
+            """,
+            (storage_path, size_bytes, image_id),
+        )
+        conn.commit()
+    finally:
+        cur.close()
+
+
+def reset_stuck_claim_photos(
+    conn,
+    claim_id: str,
+    user_id: str,
+    *,
+    max_age_minutes: int | None = None,
+) -> dict[str, int] | None:
+    """Reset stuck/failed image rows and requeue running ingest jobs for one claim."""
+    from app.db import reclaim_stale_ingest_jobs
+
+    if not get_claim(conn, claim_id, user_id):
+        return None
+
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE report_claim_images i
+            SET analysis_status = 'pending'
+            FROM report_claims c
+            WHERE i.claim_id = c.claim_id
+              AND i.claim_id = %s::uuid
+              AND c.user_id = %s
+              AND i.vision_analysis IS NULL
+              AND i.analysis_status IN ('running', 'failed')
+            """,
+            (claim_id, user_id),
+        )
+        reset_images = cur.rowcount
+    finally:
+        cur.close()
+
+    reclaimed_jobs = reclaim_stale_ingest_jobs(
+        conn,
+        max_age_minutes=max_age_minutes,
+        claim_id=claim_id,
+    )
+    conn.commit()
+    return {"reset_images": reset_images, "reclaimed_jobs": reclaimed_jobs}
 
 
 def update_image_analysis_status(conn, image_id: str, status: str) -> None:

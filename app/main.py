@@ -20,13 +20,14 @@ from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse, Stre
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 import psycopg2
-from psycopg2 import pool as psycopg2_pool
 
 from app.reranker import Reranker
 
 from app.db import (
     INGEST_JOB_KIND_GOOGLE_DRIVE,
+    cancel_ingest_batch,
     create_db,
+    create_db_pool,
     create_ingest_batch,
     delete_document as remove_document_from_db,
     email_in_signup_allowlist,
@@ -39,7 +40,6 @@ from app.db import (
     is_connection_error,
     list_documents,
     list_doc_title_pairs,
-    NoPrepareConnection,
 )
 from app.models import (
     AskRequest,
@@ -66,7 +66,7 @@ from app.indexing import index_document, reindex_document
 from app.embeddings import HttpEmbedder
 from app.http_client import aclose_async_client, get_async_client
 from app.ingest_core import ingest_new_document
-from app.ingest_jobs import IngestBatchEnqueueResponse, IngestBatchStatusResponse
+from app.ingest_jobs import BatchCancelResponse, IngestBatchEnqueueResponse, IngestBatchStatusResponse
 from app.ingest_worker import ingest_worker_loop
 from app.retrieval import (
     FusedHit,
@@ -89,11 +89,20 @@ from app.drive_client import (
     build_drive_folder_context,
 )
 from app.pdf_extract import extract_text_from_pdf, sanitize_doc_id_from_filename
-from app.auth import get_current_user
+from app.auth import get_ask_user, get_current_user
+from app.demo import (
+    acquire_demo_ask_quota,
+    check_demo_signup_allowed,
+    demo_anonymous_enabled,
+    demo_enabled_tabs,
+    demo_forbidden,
+    demo_open_signup_enabled,
+    is_demo_mode,
+)
 from app.health import build_deep_response, build_ready_response
 from app.config import (
-    DATABASE_CONNECTION_KWARGS,
     DATABASE_URL,
+    DEMO_GATE_MESSAGE_TEMPLATE,
     report_writer_database_url,
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
@@ -114,6 +123,7 @@ from app.config import (
     RERANK_ENABLED
 )
 from app import llm_client
+from app.ask_router import resolve_ask_route, retrieve_nearby_storm_chunks
 from app.similar_titles import find_similar_titles, select_newest_versions
 from app.monitoring.middleware import PrometheusMiddleware
 from app.monitoring.metrics import (
@@ -142,20 +152,6 @@ logging.getLogger("app").addHandler(_file_handler)
 logger.info("App log file: %s", _FILE_LOG)
 
 
-
-def _create_db_pool():
-    """Create Postgres connection pool. Supabase: SSL is added in config; use NoPrepare for transaction mode (6543)."""
-    # Use parsed connection kwargs when available (handles passwords with =, &, ? in DATABASE_URL).
-    if DATABASE_CONNECTION_KWARGS:
-        conn_kwargs = dict(DATABASE_CONNECTION_KWARGS)
-        if "pooler.supabase.com" in conn_kwargs.get("host", "") and conn_kwargs.get("port") == 6543:
-            conn_kwargs["connection_factory"] = NoPrepareConnection
-        return psycopg2_pool.ThreadedConnectionPool(1, 10, **conn_kwargs)
-    kwargs = {"minconn": 1, "maxconn": 10, "dsn": DATABASE_URL}
-    if "pooler.supabase.com" in DATABASE_URL and ":6543" in DATABASE_URL:
-        kwargs["connection_factory"] = NoPrepareConnection
-    return psycopg2_pool.ThreadedConnectionPool(**kwargs)
-
 async def _warm_reranker(app):
     # Marks readiness once the load attempt finishes so /health/ready gates traffic
     # until the model is in memory (or the attempt has terminally failed).
@@ -177,14 +173,18 @@ async def _warm_reranker(app):
 async def lifespan(app):
     if not DATABASE_URL:
         raise ValueError("DATABASE_URL must be set for Postgres connection")
+    from app.demo_database import assert_demo_database_config, assert_demo_database_content
+
+    assert_demo_database_config()
     # Retry pool creation: Supabase free-tier projects pause after inactivity and may drop the first connection.
     last_error = None
     for attempt in range(1, 4):
         try:
-            db_pool = _create_db_pool()
+            db_pool = create_db_pool()
             conn = db_pool.getconn()
             try:
                 create_db(conn)
+                assert_demo_database_content(conn)
             finally:
                 db_pool.putconn(conn)
             break
@@ -201,6 +201,20 @@ async def lifespan(app):
         ) from last_error
 
     app.state.db_pool = db_pool
+
+    if is_demo_mode():
+        from app.demo_seed import maybe_seed_demo_corpus
+
+        def _seed_demo() -> int | None:
+            conn = db_pool.getconn()
+            try:
+                return maybe_seed_demo_corpus(conn)
+            finally:
+                db_pool.putconn(conn)
+
+        seeded = await asyncio.to_thread(_seed_demo)
+        if seeded:
+            logger.info("Demo startup seeded %s synthetic report(s)", seeded)
 
     # Create the shared keep-alive HTTP client now so it binds to this event loop and the
     # first embedding/LLM call reuses a warm connection pool instead of a fresh handshake.
@@ -225,7 +239,10 @@ async def lifespan(app):
         logger.info("Reranker disabled")
 
     ingest_task = None
-    if INGEST_WORKER_ENABLED:
+    ingest_worker_enabled = INGEST_WORKER_ENABLED and not is_demo_mode()
+    if is_demo_mode() and INGEST_WORKER_ENABLED:
+        logger.warning("Demo mode: forcing INGEST_WORKER_ENABLED=0")
+    if ingest_worker_enabled:
         ingest_task = asyncio.create_task(ingest_worker_loop(db_pool))
         logger.info("Ingest worker started")
     else:
@@ -234,22 +251,25 @@ async def lifespan(app):
     report_writer_cm = None
     app.state.report_writer_graph = None
     app.state.report_writer_regen_graph = None
-    try:
-        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-        from app.report_writer.graph import build_regenerate_section_graph, build_report_writer_graph
+    if not is_demo_mode():
+        try:
+            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+            from app.report_writer.graph import build_regenerate_section_graph, build_report_writer_graph
 
-        rw_db_url = report_writer_database_url()
-        if rw_db_url != DATABASE_URL:
-            logger.info("Report Writer checkpointer using session-mode Postgres URL (6543 pooler is incompatible)")
-        report_writer_cm = AsyncPostgresSaver.from_conn_string(rw_db_url)
-        checkpointer = await report_writer_cm.__aenter__()
-        await checkpointer.setup()
-        app.state.report_writer_graph = build_report_writer_graph(checkpointer)
-        app.state.report_writer_regen_graph = build_regenerate_section_graph(checkpointer)
-        app.state.report_writer_checkpointer_cm = report_writer_cm
-        logger.info("Report Writer LangGraph compiled with Postgres checkpointer")
-    except Exception as e:
-        logger.warning("Report Writer graph init failed (report-writer routes unavailable): %s", e)
+            rw_db_url = report_writer_database_url()
+            if rw_db_url != DATABASE_URL:
+                logger.info("Report Writer checkpointer using session-mode Postgres URL (6543 pooler is incompatible)")
+            report_writer_cm = AsyncPostgresSaver.from_conn_string(rw_db_url)
+            checkpointer = await report_writer_cm.__aenter__()
+            await checkpointer.setup()
+            app.state.report_writer_graph = build_report_writer_graph(checkpointer)
+            app.state.report_writer_regen_graph = build_regenerate_section_graph(checkpointer)
+            app.state.report_writer_checkpointer_cm = report_writer_cm
+            logger.info("Report Writer LangGraph compiled with Postgres checkpointer")
+        except Exception as e:
+            logger.warning("Report Writer graph init failed (report-writer routes unavailable): %s", e)
+    else:
+        logger.info("Report Writer disabled (demo mode)")
 
     yield
 
@@ -293,6 +313,12 @@ if _cors:
     )
 
 app.add_middleware(PrometheusMiddleware)
+
+
+def block_in_demo() -> None:
+    """FastAPI dependency: reject routes unavailable in demo deployments."""
+    if is_demo_mode():
+        demo_forbidden()
 
 
 async def with_db_conn_retry(request: Request, async_fn):
@@ -405,6 +431,17 @@ def _invite_code_matches(provided: str | None, expected: str) -> bool:
 @app.get("/config")
 def get_config():
     """Public: Supabase URL and anon key for frontend auth. No secrets."""
+    if is_demo_mode():
+        return {
+            "supabase_url": SUPABASE_URL or "",
+            "supabase_anon_key": SUPABASE_ANON_KEY or "",
+            "signup_invite_enabled": False,
+            "public_app_url": PUBLIC_APP_URL or "",
+            "demo_mode": True,
+            "demo_anonymous": demo_anonymous_enabled(),
+            "enabled_tabs": demo_enabled_tabs(),
+            "demo_gate_message": DEMO_GATE_MESSAGE_TEMPLATE,
+        }
     return {
         "supabase_url": SUPABASE_URL or "",
         "supabase_anon_key": SUPABASE_ANON_KEY or "",
@@ -414,11 +451,12 @@ def get_config():
         "google_drive_default_folder_label": GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL or "",
         "google_drive_jobs_root_folder_id": parse_drive_folder_id(GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID) or "",
         "google_drive_jobs_root_folder_label": GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL or "",
+        "demo_mode": False,
     }
 
 
 @app.post("/auth/signup", response_model=SignupResponse)
-def auth_signup(request: Request, body: SignupRequest):
+async def auth_signup(request: Request, body: SignupRequest):
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
         raise HTTPException(
             status_code=503,
@@ -428,18 +466,21 @@ def auth_signup(request: Request, body: SignupRequest):
     if "@" not in email or email.startswith("@"):
         raise HTTPException(status_code=400, detail="Invalid email")
 
-    invite_ok = bool(SIGNUP_INVITE_CODE) and _invite_code_matches(
-        body.invite_code,
-        SIGNUP_INVITE_CODE,
-    )
+    if is_demo_mode() and demo_open_signup_enabled():
+        await check_demo_signup_allowed(request)
+    else:
+        invite_ok = bool(SIGNUP_INVITE_CODE) and _invite_code_matches(
+            body.invite_code,
+            SIGNUP_INVITE_CODE,
+        )
 
-    def allowed(conn):
-        if invite_ok:
-            return True
-        return email_in_signup_allowlist(conn, email)
+        def allowed(conn):
+            if invite_ok:
+                return True
+            return email_in_signup_allowlist(conn, email)
 
-    if not with_db_conn_retry_sync(request, allowed):
-        raise HTTPException(status_code=403, detail=_SIGNUP_FORBIDDEN)
+        if not with_db_conn_retry_sync(request, allowed):
+            raise HTTPException(status_code=403, detail=_SIGNUP_FORBIDDEN)
 
     url = f"{SUPABASE_URL}/auth/v1/admin/users"
     headers = {
@@ -502,6 +543,7 @@ async def ingest(
     request: Request,
     ingest_request: IngestRequest,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     async def do_ingest(conn):
         try:
@@ -546,6 +588,7 @@ async def ingest_file(
     source_modified_at: str | None = Form(default=None),
     source_url: str | None = Form(default=None),
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     """
     Ingest a PDF file: extract text, then chunk, embed, and store (same as POST /ingest).
@@ -615,7 +658,10 @@ async def ingest_file(
 
 
 @app.get("/drive/test")
-async def drive_test(user_id: str = Depends(get_current_user)):
+async def drive_test(
+    user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
+):
     """
     Test Google Drive credentials. Returns { "ok": true } on success.
     Requires authenticated user.
@@ -677,6 +723,7 @@ def _build_drive_file_list(
 async def drive_folder(
     folder_id: str | None = None,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     """
     Resolve folder location for Drive UI (name/path or team inbox label).
@@ -701,6 +748,7 @@ async def drive_files(
     file_ids: str | None = None,
     collapse_versions: bool = True,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     """
     List ingestable Drive files (Google Docs, PDF, DOCX). Optional folder_id or file_ids.
@@ -754,6 +802,7 @@ async def ingest_google_drive(
     request: Request,
     body: IngestGoogleDriveRequest,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     """
     Enqueue ingestable Drive files for background ingest (metadata list only).
@@ -812,6 +861,7 @@ async def get_ingest_batch_status(
     request: Request,
     batch_id: str,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     """Poll ingest batch progress (pending/running/succeeded/failed/skipped counts)."""
 
@@ -837,12 +887,43 @@ async def get_ingest_batch_status(
             succeeded=batch["succeeded"],
             failed=batch["failed"],
             skipped=batch["skipped"],
+            cancelled=batch.get("cancelled", 0),
             errors=errors,
             created_at=batch["created_at"],
             updated_at=batch["updated_at"],
         )
 
     return await with_db_conn_retry(request, do_get)
+
+
+@app.post("/ingest/batches/{batch_id}/cancel", response_model=BatchCancelResponse)
+async def cancel_ingest_batch_route(
+    request: Request,
+    batch_id: str,
+    user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
+):
+    """Cancel pending jobs in an ingest batch."""
+
+    async def do_cancel(conn):
+        batch = get_ingest_batch(conn, batch_id)
+        if not batch:
+            raise HTTPException(status_code=404, detail="Batch not found")
+        if batch["kind"] == "claim_photo_sync":
+            from app.db import get_ingest_batch_claim_context
+            from app.report_writer.queries import get_claim
+
+            ctx = get_ingest_batch_claim_context(conn, batch_id)
+            if not ctx or not get_claim(conn, ctx["claim_id"], user_id):
+                raise HTTPException(status_code=404, detail="Batch not found")
+        if batch["status"] in ("completed", "failed", "cancelled"):
+            return batch.get("cancelled", 0)
+        cancelled_jobs = cancel_ingest_batch(conn, batch_id)
+        conn.commit()
+        return cancelled_jobs
+
+    cancelled_jobs = await with_db_conn_retry(request, do_cancel)
+    return BatchCancelResponse(cancelled_jobs=cancelled_jobs)
 
 
 def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> str | None:
@@ -903,6 +984,24 @@ async def _rerank_chunks(
     # CPU-bound model.predict -> off the event loop so concurrent /ask aren't blocked
     ranked = await asyncio.to_thread(reranker.rerank, question, payload, top_k)
     return [d["_chunk"] for d in ranked]
+
+async def _nearby_storm_ask(
+    conn,
+    ask_request: AskRequest,
+) -> AskResponse:
+    """Structured same-storm distance lookup without LLM."""
+    answer, top_chunks = await retrieve_nearby_storm_chunks(conn, ask_request)
+    if answer is None:
+        record_no_context_response("sync")
+        return AskResponse(
+            answer=(
+                "I don't have enough location or storm context to find nearby properties. "
+                "Provide claim_context with storm_id and an address or coordinates."
+            ),
+            top_chunks=[],
+        )
+    return AskResponse(answer=answer, top_chunks=top_chunks)
+
 
 async def _retrieve_for_ask(
     conn,
@@ -997,12 +1096,23 @@ def _sources_payload_for_sse(top_chunks: list[RetrievedChunk]) -> list[dict]:
 async def ask(
     request: Request,
     ask_request: AskRequest,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_ask_user),
 ):
+    if is_demo_mode():
+        await acquire_demo_ask_quota(request, user_id)
+
     rag_endpoint = "sync"
 
     async def do_ask(conn):
         rate_limiter = request.app.state.rate_limiter
+        route = resolve_ask_route(
+            ask_request.question,
+            ask_request.query_mode,
+            ask_request.claim_context,
+        )
+        if route == "nearby_storm":
+            return await _nearby_storm_ask(conn, ask_request)
+
         embedder = HttpEmbedder()
         logger.info("ask: embedding query (1 text)")
         t_embed = time.perf_counter()
@@ -1040,13 +1150,30 @@ async def ask(
 async def ask_stream(
     request: Request,
     ask_request: AskRequest,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_ask_user),
 ):
     """SSE stream: ``event: sources`` then ``event: token`` (JSON payloads), aligned with SPA useStreamingAsk."""
+    if is_demo_mode():
+        await acquire_demo_ask_quota(request, user_id)
 
     rag_endpoint = "stream"
 
     async def do_prepare(conn):
+        route = resolve_ask_route(
+            ask_request.question,
+            ask_request.query_mode,
+            ask_request.claim_context,
+        )
+        if route == "nearby_storm":
+            answer, top_chunks = await retrieve_nearby_storm_chunks(conn, ask_request)
+            if answer is None:
+                answer = (
+                    "I don't have enough location or storm context to find nearby properties. "
+                    "Provide claim_context with storm_id and an address or coordinates."
+                )
+                top_chunks = []
+            return None, answer, top_chunks
+
         rate_limiter = request.app.state.rate_limiter
         embedder = HttpEmbedder()
         logger.info("ask_stream: embedding query (1 text)")
@@ -1065,11 +1192,23 @@ async def ask_stream(
 
     async def event_iter():
         try:
-            rate_limiter, prompt, top_chunks = await with_db_conn_retry(request, do_prepare)
+            prepared = await with_db_conn_retry(request, do_prepare)
         except Exception:
             record_stream_retrieval_failed()
             yield f"event: error\ndata: {json.dumps({'detail': 'retrieval_failed'})}\n\n"
             return
+
+        # Nearby-storm route returns (None, answer, chunks) — no LLM.
+        if prepared[0] is None and prepared[1] is not None:
+            _, answer, top_chunks = prepared
+            if not top_chunks:
+                record_no_context_response(rag_endpoint)
+            payload = {"sources": _sources_payload_for_sse(top_chunks), "chunks_used": len(top_chunks)}
+            yield f"event: sources\ndata: {json.dumps(payload)}\n\n"
+            yield f"event: token\ndata: {json.dumps({'token': answer})}\n\n"
+            return
+
+        rate_limiter, prompt, top_chunks = prepared
 
         if prompt is None:
             record_no_context_response(rag_endpoint)
@@ -1106,6 +1245,7 @@ async def ask_stream(
 def get_documents(
     request: Request,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     def do_list(conn):
         rows = list_documents(conn)
@@ -1137,6 +1277,7 @@ async def reindex_document_endpoint(
     request: Request,
     body: ReindexRequest | None = None,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     """
     Re-chunk and re-embed a document from stored full_text (no re-upload).
@@ -1172,6 +1313,7 @@ def delete_document_route(
     doc_id: str,
     request: Request,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     def do_delete(conn):
         if not remove_document_from_db(conn, doc_id):
@@ -1188,6 +1330,7 @@ def get_similar_titles(
     limit: int = 5,
     min_ratio: float = 0.82,
     user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
 ):
     """Advisory fuzzy match of proposed name against all document titles in the shared library."""
     if not proposed.strip():
@@ -1268,9 +1411,10 @@ async def service_error_handler(request: Request, exc: LLMServiceError):
 @app.exception_handler(LLMRateLimitedError)
 async def service_error_handler(request: Request, exc: LLMRateLimitedError):
     logger.warning("LLM rate limit (429): %s", exc)
+    detail = str(exc).strip() or "LLM rate limit issue."
     return JSONResponse(
         status_code=429,
-        content={"detail": "LLM rate limit issue."},
+        content={"detail": detail},
     )
 
 
@@ -1298,7 +1442,10 @@ def _google_flow():
 
 
 @app.get("/auth/google")
-async def auth_google(request: Request):
+async def auth_google(
+    request: Request,
+    _demo: None = Depends(block_in_demo),
+):
     """
     Start one-time OAuth: redirect to Google consent (Drive read-only).
     After approval, user is sent to /auth/google/callback.
@@ -1318,7 +1465,10 @@ async def auth_google(request: Request):
 
 
 @app.get("/auth/google/callback", response_class=HTMLResponse)
-async def auth_google_callback(request: Request):
+async def auth_google_callback(
+    request: Request,
+    _demo: None = Depends(block_in_demo),
+):
     """
     OAuth callback: exchange code for tokens, show refresh token to set in .env.
     """
@@ -1367,7 +1517,8 @@ async def auth_google_callback(request: Request):
 
 from app.report_writer.router import router as report_writer_router
 
-app.include_router(report_writer_router)
+if not is_demo_mode():
+    app.include_router(report_writer_router)
 
 
 # Mount static frontend last so API routes take precedence.
