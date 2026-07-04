@@ -96,6 +96,8 @@ LLM_RATE_LIMIT_SECONDS = int(os.getenv("LLM_RATE_LIMIT_SECONDS", 60))
 
 # Health: /health/ready (DB); /health/deep (DB + embed; optional LLM via HEALTH_DEEP_CHECK_LLM)
 HEALTH_DEEP_TIMEOUT = int(os.getenv("HEALTH_DEEP_TIMEOUT", "5"))
+# Max seconds to wait for Postgres on /health/ready (Render probe timeout is 5s).
+HEALTH_READY_DB_TIMEOUT = float(os.getenv("HEALTH_READY_DB_TIMEOUT", "3"))
 # Ingest background worker (Postgres job queue)
 INGEST_WORKER_ENABLED = os.getenv("INGEST_WORKER_ENABLED", "1").strip().lower() in ("1", "true", "yes")
 # Reclaim ingest_jobs stuck in running after a crash/OOM (worker startup + periodic reclaim).
@@ -171,6 +173,18 @@ _raw_sim_thresh = os.getenv("RAG_SIMILARITY_ALERT_THRESHOLD", "").strip()
 RAG_SIMILARITY_ALERT_THRESHOLD: float | None = (
     float(_raw_sim_thresh) if _raw_sim_thresh else None
 )
+
+# OpenTelemetry tracing: export spans via OTLP when OTEL_ENABLED; off by default (tests/CI).
+def tracing_enabled() -> bool:
+    """True when OTEL_ENABLED env is set (read each time for tests)."""
+    return os.getenv("OTEL_ENABLED", "").lower() in ("1", "true", "yes")
+
+
+OTEL_ENABLED = tracing_enabled()
+OTEL_SERVICE_NAME = os.getenv("OTEL_SERVICE_NAME", "verbiage").strip()
+OTEL_EXPORTER_OTLP_ENDPOINT = os.getenv(
+    "OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:4318"
+).strip().rstrip("/")
 
 # Visual Crossing Timeline API — historical wind for Report Writer weather section.
 VISUAL_CROSSING_API_KEY = os.getenv("VISUAL_CROSSING_API_KEY", "").strip()
