@@ -2,6 +2,7 @@
 .env
 *.pem
 observability/secrets/metrics_token
+observability/.env
 
 # Python
 __pycache__/
@@ -42,3 +43,6 @@ files_for_reference/WindowTest2/
 # Test reference pages
 files_for_reference/testing/before.pages
 files_for_reference/testing/after.pages
+
+# Engineer seal stays on the private repo.
+app/report_writer/assets/engineer_stamp.png

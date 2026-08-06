@@ -9,6 +9,7 @@ import type {
   SectionContent,
   WeatherOptionsResponse,
   AddressSuggestion,
+  HistoricalAerialsResponse,
   PropertyMapResponse,
 } from '../types'
 
@@ -116,6 +117,18 @@ export async function fetchPropertyMap(address: string, claimId?: string): Promi
   return res.json() as Promise<PropertyMapResponse>
 }
 
+export async function fetchHistoricalAerials(
+  address: string,
+  date: string,
+  claimId?: string,
+): Promise<HistoricalAerialsResponse> {
+  const q = new URLSearchParams({ address, date })
+  if (claimId) q.set('claim_id', claimId)
+  const res = await apiFetch(`${BASE}/historical-aerials?${q}`)
+  if (!res.ok) throw new Error(await readErrorDetail(res))
+  return res.json() as Promise<HistoricalAerialsResponse>
+}
+
 export async function matchDrivePhotoFolder(address: string) {
   const q = new URLSearchParams({ address })
   const res = await apiFetch(`${BASE}/drive/match-folder?${q}`)
@@ -136,6 +149,8 @@ export async function suggestAddresses(q: string): Promise<AddressSuggestion[]> 
 }
 
 export async function syncClaimPhotosFromDrive(claimId: string, folderId?: string) {
+  // Omit folder_id so the server syncs every linked folder on the claim.
+  // Passing folder_id forces a single-folder override (legacy / one-off use).
   const res = await apiFetchRetry(
     `${BASE}/claims/${claimId}/photos/sync-drive`,
     {
@@ -150,6 +165,7 @@ export async function syncClaimPhotosFromDrive(claimId: string, folderId?: strin
     total: number
     image_count: number
     job_ids: string[]
+    folder_ids?: string[]
   }>
 }
 

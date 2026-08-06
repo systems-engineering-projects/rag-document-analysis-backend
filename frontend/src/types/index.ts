@@ -24,6 +24,14 @@ export interface LookupResult {
   sources: Source[]
   chunksUsed: number
   streaming: boolean
+  retrievalDebug?: RetrievalDebug | null
+}
+
+/** Present when Ask ran soft-refuse → rewrite-once corrective retrieval. */
+export interface RetrievalDebug {
+  retried: boolean
+  original_query: string
+  rewritten_query: string
 }
 
 /** A passage the user kept aside to reuse while drafting a new report. */
@@ -49,6 +57,7 @@ export interface AskResponseJson {
   answer: string
   top_chunks: RetrievedChunk[]
   prompt_tokens_estimate?: number | null
+  retrieval_debug?: RetrievalDebug | null
 }
 
 export interface DocumentSummary {
@@ -167,6 +176,19 @@ export interface SectionContent {
   sources?: ReportWriterSource[]
 }
 
+export interface DrivePhotoFolderRef {
+  id: string
+  label: string
+}
+
+export interface HistoricalAerialItem {
+  year: number
+  path?: string | null
+  include?: boolean
+  preview?: string
+  image_url?: string | null
+}
+
 export interface ClaimPropertyMetadata {
   report_type?: string
   address?: string
@@ -205,8 +227,22 @@ export interface ClaimPropertyMetadata {
   property_map_satellite_path?: string
   property_map_roadmap_path?: string
   property_map_fetched_at?: string
-  [key: string]: string | undefined
+  historical_aerials_fetch_key?: string
+  historical_aerials_fetched_at?: string
+  historical_aerials_comment?: string
+  historical_aerials_resolved_address?: string
+  historical_aerials_latitude?: string
+  historical_aerials_longitude?: string
+  historical_aerials_dol_year?: string
+  historical_aerials?: HistoricalAerialItem[]
+  drive_photo_folder_id?: string
+  drive_photo_folder_label?: string
+  drive_photo_folders?: DrivePhotoFolderRef[]
+  [key: string]: string | DrivePhotoFolderRef[] | HistoricalAerialItem[] | undefined
 }
+
+/** Alias used by claim forms and Drive folder helpers. */
+export type PropertyMetadata = ClaimPropertyMetadata
 
 export type WeatherMetric = 'wind_speed' | 'wind_gust' | 'hail_size' | 'precip'
 
@@ -259,6 +295,17 @@ export interface PropertyMapResponse {
   attribution: string[]
 }
 
+export interface HistoricalAerialsResponse {
+  resolved_address: string
+  latitude: number | null
+  longitude: number | null
+  fetch_key: string
+  dol_year: number
+  aerials: HistoricalAerialItem[]
+  comment: string
+  attribution: string[]
+}
+
 export interface ReportTypeSection {
   key: string
   label: string
@@ -275,7 +322,7 @@ export interface Claim {
   claim_id: string
   user_id: string
   title: string
-  property_metadata: Record<string, string>
+  property_metadata: PropertyMetadata
   field_notes: string
   status: string
   created_at?: string | null
@@ -285,13 +332,13 @@ export interface Claim {
 
 export interface ClaimCreatePayload {
   title?: string
-  property_metadata?: Record<string, string>
+  property_metadata?: PropertyMetadata
   field_notes?: string
 }
 
 export interface ClaimUpdatePayload {
   title?: string
-  property_metadata?: Record<string, string>
+  property_metadata?: PropertyMetadata
   field_notes?: string
 }
 
