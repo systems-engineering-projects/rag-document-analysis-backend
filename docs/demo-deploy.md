@@ -1,5 +1,15 @@
 # Demo deployment operator runbook
 
+Preferred (one Render bill): guests and signed-in users share
+**https://rag-document-analysis-backend.onrender.com/**.
+
+- **TrueDB** (`liveprojectref`) — `DATABASE_URL` + `SUPABASE_*` (the only login)
+- **verbiage-demo** (`demoprojectref`) — `DEMO_DATABASE_URL` (sample `eval_fixture` docs)
+- Do **not** set `DEMO_MODE` on that service. Guests Search without JWT; TrueDB JWTs use the real corpus.
+- After smoke tests, suspend the `trueai` web service.
+
+A **demo-only** second service (`DEMO_MODE=1`, no Google) remains documented below if you still need a isolated demo host.
+
 Public Ask-only demo on a **second Render web service** with a **separate Supabase project** and the synthetic eval corpus (`app/demo_corpus/`). Production is unchanged when prod env vars stay as they are today.
 
 ## Render terminology
@@ -38,8 +48,8 @@ No intentional prod change when `DEMO_MODE` is **unset** on `rag-document-analys
 2. **Project Settings → API**: copy `SUPABASE_URL`, anon key, JWT secret, service role key.
 3. **Authentication → Providers**: Email enabled; **disable** “Allow new users to sign up” (signup goes through the app backend).
 4. **Authentication → URL Configuration** (after you know the Render URL):
-   - Site URL: `https://verbiage-demo.onrender.com` (or your custom domain)
-   - Redirect URLs: `https://verbiage-demo.onrender.com/**`
+   - Site URL: `https://rag-document-analysis-backend.onrender.com` (or your custom domain)
+   - Redirect URLs: `https://rag-document-analysis-backend.onrender.com/**`
 
 ---
 
@@ -72,7 +82,7 @@ Render → **verbiage-demo** → **Environment**:
 | `SUPABASE_JWT_SECRET` | Demo JWT secret |
 | `SUPABASE_SERVICE_ROLE_KEY` | Demo service role |
 | `OPENAI_API_KEY` | Your key (set billing alerts in OpenAI) |
-| `PUBLIC_APP_URL` | `https://<demo-host>.onrender.com` |
+| `PUBLIC_APP_URL` | `https://rag-document-analysis-backend.onrender.com` |
 | `PROD_SUPABASE_PROJECT_REF` | Prod Supabase project ref (blocklist; startup fails if `DATABASE_URL` matches) |
 
 Non-secret defaults (from [`render.yaml`](../render.yaml) or set manually):
@@ -104,7 +114,7 @@ python scripts/seed_demo_db.py
 
 Or from Render **Shell** on `verbiage-demo` after first deploy.
 
-Seeds 12 fictional reports from `app/demo_corpus/` — no real client data.
+Seeds 15 fictional reports from `app/demo_corpus/` — no real client data.
 
 On deploy, demo mode also auto-seeds when the database is empty or has fewer `eval_fixture` documents than the corpus directory. Set `DEMO_RESEED_CORPUS=1` to force a full refresh.
 
@@ -114,9 +124,10 @@ On deploy, demo mode also auto-seeds when the database is empty or has fewer `ev
 
 1. Open demo URL → Search tab loads immediately (no sign-in when `DEMO_ANONYMOUS=1`).
 2. **Search**: ask *“What roof damage was found at 100 Harbor Example Road in Sampletown?”* → grounded answer + citations.
-3. **Report Writer** / **Documents** / **Drive** → upsell message, no API data.
-4. Ask 21 times within an hour → rate-limit message on the 21st.
-5. Confirm prod URL still works (no `DEMO_MODE` on prod service).
+3. **Search, retrieval retry**: turn on **Show retrieval retries (rewritten query)** and ask *“Which houses had intact tiles and not a storm-created opening?”* → **Retrieval retried once**, then citations for 300 Cedar Lane and 412 Example Drive.
+4. **Report Writer** / **Documents** / **Drive** → upsell message, no API data.
+5. Ask 21 times within an hour → rate-limit message on the 21st.
+6. Confirm prod URL still works (no `DEMO_MODE` on prod service).
 
 ---
 
@@ -140,4 +151,4 @@ On deploy, demo mode also auto-seeds when the database is empty or has fewer `ev
 | Demo Supabase | Free tier (may pause when idle — open dashboard before demos) |
 | OpenAI on demo | Cents (capped per user) |
 
-Prod Standard (~$25) is unchanged.
+Live service is Free (`true-ai-service`) with the reranker off. Demo is Free (`true-ai-demo`).

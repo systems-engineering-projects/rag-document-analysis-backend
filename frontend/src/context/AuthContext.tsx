@@ -5,6 +5,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import type { Session, SupabaseClient } from '@supabase/supabase-js'
@@ -79,6 +80,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [supabase, setSupabase] = useState<SupabaseClient | null>(null)
   const [session, setSession] = useState<Session | null>(null)
   const [passwordRecovery, setPasswordRecovery] = useState(false)
+  const sessionRef = useRef<Session | null>(null)
+  sessionRef.current = session
 
   useEffect(() => {
     let cancelled = false
@@ -89,12 +92,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (cancelled) return
         setPublicConfig(cfg)
 
-        if (cfg.demo_anonymous) {
-          setLoading(false)
-          return
-        }
-
         if (!cfg.supabase_url || !cfg.supabase_anon_key) {
+          if (cfg.demo_anonymous) {
+            setLoading(false)
+            return
+          }
           setError(
             'Supabase Auth is not configured on the server (/config missing credentials). Set SUPABASE_URL and SUPABASE_ANON_KEY.',
           )
@@ -146,9 +148,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
-    setAuthTokenGetter(
-      supabase ? async () => (await supabase.auth.getSession()).data.session?.access_token ?? null : null,
-    )
+    if (!supabase) {
+      setAuthTokenGetter(null)
+      return
+    }
+    const client = supabase
+    setAuthTokenGetter(async () => {
+      const fromHook = sessionRef.current?.access_token
+      if (fromHook) return fromHook
+      return (await client.auth.getSession()).data.session?.access_token ?? null
+    })
     return () => setAuthTokenGetter(null)
   }, [supabase])
 

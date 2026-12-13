@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import base64
 import logging
+import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from urllib.parse import quote
+from urllib.parse import quote, urlparse, urlunparse
 
 from fastapi import HTTPException
 
-from app.config import GOOGLE_MAPS_API_KEY
+from app.config import GOOGLE_MAPS_API_KEY, GOOGLE_MAPS_HTTP_REFERER
 from app.http_client import get_async_client
 from app.report_writer.image_utils import compress_image_bytes
 from app.report_writer.storage import delete_claim_image_file, write_claim_image
@@ -32,6 +33,7 @@ class GeocodeResult:
     latitude: float
     longitude: float
     resolved_address: str
+    county: str = ""
 
 
 @dataclass
@@ -95,6 +97,46 @@ def _preview_data_url(data: bytes) -> str:
     return f"data:image/jpeg;base64,{encoded}"
 
 
+def _normalize_maps_referer(raw: str) -> str | None:
+    """Return origin only when the URL has a real http(s) host. Skip malformed env values."""
+    value = (raw or "").strip()
+    if not value:
+        return None
+    if value.startswith(("http://", "https://")):
+        parsed = urlparse(value)
+    elif "://" in value or value.startswith(("http:", "https:")):
+        return None
+    else:
+        parsed = urlparse(f"https://{value}")
+    host = (parsed.netloc or "").split("@")[-1].split(":")[0]
+    if parsed.scheme not in ("http", "https") or "." not in host:
+        return None
+    origin = urlunparse((parsed.scheme, parsed.netloc, "", "", "", "")).rstrip("/")
+    return origin or None
+
+
+def _google_maps_request_headers() -> dict[str, str]:
+    """Optional Referer for website-restricted keys. IP-restricted keys must send none."""
+    origin = _normalize_maps_referer(GOOGLE_MAPS_HTTP_REFERER)
+    if not origin:
+        return {}
+    return {"Referer": f"{origin}/", "Origin": origin}
+
+
+def _maps_key_restriction_detail(message: str, kind: str) -> str:
+    lower = (message or "").lower()
+    if "not authorized" in lower or "empty referer" in lower:
+        return (
+            f"{kind} API error: this Google Maps key is restricted and the "
+            "server request was rejected (missing/blocked Referer or IP). "
+            "In Google Cloud Console, set Application restriction to IP addresses "
+            "and allow this host’s outbound IP, or set HTTP referrers and "
+            "GOOGLE_MAPS_HTTP_REFERER to a matching origin. "
+            f"Google said: {message}"
+        )
+    return f"{kind} API error: {message}"
+
+
 async def geocode_address(address: str) -> GeocodeResult:
     if not GOOGLE_MAPS_API_KEY:
         raise HTTPException(
@@ -111,6 +153,7 @@ async def geocode_address(address: str) -> GeocodeResult:
         resp = await client.get(
             _GEOCODE_URL,
             params={"address": addr, "key": GOOGLE_MAPS_API_KEY},
+            headers=_google_maps_request_headers(),
             timeout=15.0,
         )
     except Exception as e:
@@ -127,7 +170,8 @@ async def geocode_address(address: str) -> GeocodeResult:
         raise HTTPException(status_code=404, detail="Address could not be geocoded")
     if status not in ("OK",):
         message = data.get("error_message") or status or "unknown error"
-        raise HTTPException(status_code=502, detail=f"Geocoding API error: {message}")
+        logger.warning("Google geocode status=%s error=%s", status, message)
+        raise HTTPException(status_code=502, detail=_maps_key_restriction_detail(message, "Geocoding"))
 
     results = data.get("results") or []
     if not results:
@@ -144,7 +188,17 @@ async def geocode_address(address: str) -> GeocodeResult:
         latitude=float(lat),
         longitude=float(lon),
         resolved_address=(top.get("formatted_address") or addr).strip(),
+        county=_county_from_geocode(top),
     )
+
+
+def _county_from_geocode(result: dict) -> str:
+    for component in result.get("address_components") or []:
+        types = component.get("types") or []
+        if "administrative_area_level_2" in types:
+            name = (component.get("long_name") or "").strip()
+            return re.sub(r"\s+County$", "", name, flags=re.I).strip()
+    return ""
 
 
 async def fetch_static_map(
@@ -181,7 +235,12 @@ async def fetch_static_map(
 
     client = get_async_client()
     try:
-        resp = await client.get(_STATIC_MAP_URL, params=params, timeout=20.0)
+        resp = await client.get(
+            _STATIC_MAP_URL,
+            params=params,
+            headers=_google_maps_request_headers(),
+            timeout=20.0,
+        )
     except Exception as e:
         logger.warning("Google static map request failed (%s): %s", maptype, e)
         raise HTTPException(status_code=502, detail=f"Static map request failed: {e}") from e

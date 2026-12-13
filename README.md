@@ -226,13 +226,13 @@ Deployed on Render from the [Dockerfile](Dockerfile); [render.yaml](render.yaml)
 
 | Setting                   | Default | Purpose                                                           |
 | ------------------------- | ------- | ----------------------------------------------------------------- |
-| `RERANK_ENABLED=0`        | On      | Saves ~100MB RAM; avoids reranker warm-up 503s on small instances |
+| `RERANK_ENABLED=0`        | Off     | Live Free tier. Set `RERANK_ENABLED=1` and `SKIP_RERANK=0` on a 2GB plan to bake MiniLM |
 | `INGEST_WORKER_ENABLED=1` | On      | Processes photo vision jobs in the same process (no +$7 worker)   |
 
 
 **Optional:** a separate `[rag-ingest-worker](docs/render-worker-setup.md)` isolates OOM from the API (~$7/mo on Render) — only needed for large photo batches on tiny instances.
 
-**Health check** → `/health/ready` (Postgres when reranker disabled).
+**Health check** → `/health/ready` (Postgres; reranker warm-up only when `RERANK_ENABLED=1`).
 
 Secrets (`DATABASE_URL`, `OPENAI_API_KEY`, `SUPABASE_*`, `GOOGLE_*`, …) use `sync: false` — managed in the Render dashboard.
 
@@ -258,11 +258,11 @@ The ingest worker reclaims ingest jobs stuck in `running` for `STALE_JOB_MINUTES
 A regression harness that answers one question after every retrieval/prompt tweak: **is every claim in an answer supported by the context that was actually retrieved?** It runs the real pipeline (`auto` routing -> RRF -> grounded prompt -> LLM) against a frozen corpus seeded into a throwaway pgvector container, then judges each answer's claims.
 
 ```bash
-make eval        # fast gate: local NLI judge (sentence-transformers), run every tweak
+make eval        # fast gate: retrieval recall@pool + local NLI faithfulness
 make eval-full   # deep gate: OpenAI LLM-as-judge, nightly/manual
 ```
 
-Each `make` target brings the ephemeral DB up (`docker-compose.eval.yml`), seeds `tests/eval/corpus/`, runs the suite, prints a per-question scoreboard, and tears the DB down. The whole suite is opt-in via `VERBIAGE_EVAL=1`, so a normal `pytest` run stays fast and offline. Gold questions (including deliberately unanswerable ones that must trigger a refusal) live in [tests/eval/gold_questions.yaml](tests/eval/gold_questions.yaml). Generation needs an LLM backend (OpenAI key or Ollama) and an embedding backend (or a warm `tests/eval/embeddings_cache.json`; refresh with `make eval-warm-cache`).
+Each `make` target brings the ephemeral DB up (`docker-compose.eval.yml`), seeds the frozen demo corpus, runs the suite, prints per-question scoreboards, and tears the DB down. The whole suite is opt-in via `VERBIAGE_EVAL=1`, so a normal `pytest` run stays fast and offline. Gold questions (including deliberately unanswerable ones that must trigger a refusal, plus `relevant_doc_ids` for recall@pool) live in [tests/eval/gold_questions.yaml](tests/eval/gold_questions.yaml). Faithfulness needs an LLM backend; retrieval eval needs only Docker + a warm [tests/eval/embeddings_cache.json](tests/eval/embeddings_cache.json) (`make eval-warm-cache`). Design notes: [docs/retrieval-eval.md](docs/retrieval-eval.md).
 
 **CI vs eval:** GitHub Actions runs `pytest -q` on every push (unit/integration tests, no LLM). The faithfulness harness is `make eval` locally or on a schedule — heavier, needs Docker + an LLM backend. See [setup_and_testing.md](setup_and_testing.md).
 
@@ -326,7 +326,7 @@ This app is a **team shared library**, not per-user document isolation:
 
 - **Adaptive** `auto` **routing (default)**: Each query is routed by shape — short exact-term/identifier lookups (`WY-2024`, quoted phrases) to lexical, everything else to hybrid. Hybrid was chosen after testing showed it outperforms pure vector search on specific storm-report queries (hail, shingles, wind speeds, locations, etc.); RRF fuses the vector and lexical lists without needing comparable score scales. Contractions/possessives (`what's`, `owner's`) are not treated as quoting, so natural-language questions stay on hybrid. When a query is routed to lexical because of a quoted phrase, only the quoted phrase is searched (not the verbose wrapper, whose terms would AND to no match), and if the adaptive lexical route returns nothing it falls back to hybrid — so `auto` never does worse than the hybrid default. `vector`/`lexical`/`hybrid` can still be requested explicitly.
 - **Reranking after fusion**: RRF is great at *recall* but order is rank-based, so a cross-encoder reranks a wider candidate pool by true query–document relevance before prompt assembly. Kept optional (`RERANK_ENABLED`) and lazy-loaded so tests/CI never pay the ~100MB model cost.
-- **Gate on cosine, before the LLM**: The relevance gate evaluates the cosine component regardless of retrieval mode — RRF and `ts_rank` magnitudes aren't comparable across queries, so cosine is the only signal that says anything about *absolute* relevance. Refusing below the threshold avoids both hallucinations and wasted LLM spend on off-corpus questions. `normalize_retrieval_query` strips instructional fluff from the embed/lexical string so in-corpus topics are less likely to fail the gate by accident.
+- **Gate on cosine, before the LLM**: The relevance gate evaluates the cosine component regardless of retrieval mode — RRF and `ts_rank` magnitudes aren't comparable across queries, so cosine is the only signal that says anything about *absolute* relevance. When hybrid cosine is below the threshold but the lexical arm matched, those keyword hits are kept and the weak vector-only neighbors are dropped (`gate.rescued`). A hybrid result with no lexical match, and any vector-only result below the threshold, still refuses before the LLM. `normalize_retrieval_query` strips instructional fluff from the embed/lexical string so in-corpus topics are less likely to fail the gate by accident.
 - **Rewrite-once after soft refuse**: Hard gate fails never rewrite. If the model returns the soft-refuse canary and a small domain phrase map matches, Ask runs one extra retrieve+generate (original question still in the prompt). Bounded corrective recovery without an unbounded agent loop — see [docs/agentic-rag-vs-static.md](docs/agentic-rag-vs-static.md).
 - **Grounding strategy**: Explicit system prompt + source injection + validation step to maintain reliability in production.
 - **Durable ingest queue**: A lesson learned from real ingest testing — synchronous ingestion of large batches caused 502s, so ingestion moved to a Postgres-backed job queue with a background worker and pollable batch status.

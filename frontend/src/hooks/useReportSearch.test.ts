@@ -99,6 +99,70 @@ describe('useReportSearch', () => {
     expect(r.retrievalDebug?.rewritten_query).toBe('intact roof tiles')
   })
 
+  it('does not carry guest results into a signed-in cache', async () => {
+    window.localStorage.setItem(
+      'verbiage-search-results:guest',
+      JSON.stringify([
+        {
+          id: 'guest-1',
+          query: 'harbor example',
+          answer: 'sample hail damage',
+          sources: [],
+          chunksUsed: 0,
+          streaming: false,
+        },
+      ]),
+    )
+
+    const { result, rerender } = renderHook(
+      ({ userId }: { userId: string | null }) => useReportSearch(3, 'auto', userId),
+      { initialProps: { userId: null } },
+    )
+    expect(result.current.results).toHaveLength(1)
+    expect(result.current.results[0].query).toBe('harbor example')
+
+    act(() => {
+      rerender({ userId: 'user-123' })
+    })
+    expect(result.current.results).toHaveLength(0)
+  })
+
+  it('records corpus from the sources event', async () => {
+    mockFetch(
+      sseResponse([
+        'event: sources\ndata: {"sources": [], "chunks_used": 0, "corpus": "live"}\n\n',
+        'event: token\ndata: {"token": "ok"}\n\n',
+      ]),
+    )
+
+    const { result } = renderHook(() => useReportSearch(3, 'auto', 'user-123'))
+    await act(async () => {
+      await result.current.search('q1')
+    })
+
+    expect(result.current.results[0].corpus).toBe('live')
+  })
+
+  it('sends report_type only when a type filter is set', async () => {
+    const fetchMock = mockFetch(sseResponse(['event: token\ndata: {"token": "ok"}\n\n']))
+
+    const filtered = renderHook(() => useReportSearch(3, 'auto', null, 'roof'))
+    await act(async () => {
+      await filtered.result.current.search('brittle test')
+    })
+    const filteredBody = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)
+    expect(filteredBody.report_type).toBe('roof')
+
+    fetchMock.mockClear()
+    const open = renderHook(() => useReportSearch())
+    await act(async () => {
+      await open.result.current.search('brittle test')
+    })
+    const openBody = JSON.parse((fetchMock.mock.calls[0][1] as RequestInit).body as string)
+    expect(openBody.report_type).toBeUndefined()
+    expect(openBody.top_k).toBe(6)
+  })
+
   it('parses an event whose type and data arrive in separate network reads', async () => {
     // currentEvent must persist across read() chunks, not reset per chunk.
     mockFetch(sseResponse(['event: token\n', 'data: {"token": "split"}\n\n']))
@@ -109,5 +173,43 @@ describe('useReportSearch', () => {
     })
 
     expect(result.current.results[0].answer).toBe('split')
+  })
+
+  it('appends a reply on the same result and sends the docs already shown', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        sseResponse([
+          'event: sources\ndata: {"sources": [{"filename": "a.pdf", "doc_id": "doc-a"}, {"filename": "b.pdf", "doc_id": "doc-b"}], "chunks_used": 2}\n\n',
+          'event: token\ndata: {"token": "First."}\n\n',
+        ]),
+      )
+      .mockResolvedValueOnce(
+        sseResponse([
+          'event: sources\ndata: {"sources": [{"filename": "c.pdf", "doc_id": "doc-c"}], "chunks_used": 1}\n\n',
+          'event: token\ndata: {"token": "Next."}\n\n',
+        ]),
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { result } = renderHook(() => useReportSearch())
+    await act(async () => {
+      await result.current.search('hail damage')
+    })
+    const id = result.current.results[0].id
+    await act(async () => {
+      await result.current.followUp(id, 'More like these')
+    })
+
+    const body = JSON.parse((fetchMock.mock.calls[1][1] as RequestInit).body as string)
+    expect(body.question).toBe('hail damage')
+    expect(body.follow_up).toBe('More like these')
+    expect(body.exclude_doc_ids).toEqual(['doc-a', 'doc-b'])
+    expect(result.current.results).toHaveLength(1)
+    expect(result.current.results[0].answer).toBe('First.')
+    const reply = result.current.results[0].followUps?.[0]
+    expect(reply?.answer).toBe('Next.')
+    expect(reply?.streaming).toBe(false)
+    expect(reply?.sources[0].doc_id).toBe('doc-c')
   })
 })

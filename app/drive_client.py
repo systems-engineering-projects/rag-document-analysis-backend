@@ -4,9 +4,11 @@ Uses OAuth2 with drive.readonly scope. Lists and fetches Google Docs, PDFs, and 
 """
 
 import asyncio
+import io
 import logging
 import re
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,6 +18,7 @@ from google.auth.exceptions import RefreshError
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
+from googleapiclient.http import MediaIoBaseDownload
 
 from app.config import (
     GOOGLE_CLIENT_ID,
@@ -36,6 +39,7 @@ PDF_MIME = "application/pdf"
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 FOLDER_MIME = "application/vnd.google-apps.folder"
 EXPORT_MIME_PLAIN = "text/plain"
+EXPORT_MIME_PDF = "application/pdf"
 
 DRIVE_INGEST_MIMES: tuple[str, ...] = (
     GOOGLE_DOCS_MIME,
@@ -52,6 +56,7 @@ IMAGE_MIMES: tuple[str, ...] = (
 )
 
 MAX_DRIVE_DOWNLOAD_BYTES = 100 * 1024 * 1024  # 100 MB
+DRIVE_STREAM_CHUNK_BYTES = 1024 * 1024  # 1 MB
 MAX_FOLDER_PATH_DEPTH = 5
 # Drive `q` parents clauses are OR'd in batches to keep query strings bounded.
 DRIVE_PARENTS_PER_QUERY = 25
@@ -190,6 +195,10 @@ class DriveClientError(Exception):
     """Raised when Drive API calls fail (auth, export, etc.)."""
 
     pass
+
+
+class DriveFileTooLargeError(DriveClientError):
+    """Binary file is larger than MAX_DRIVE_DOWNLOAD_BYTES. Raised before the body is read."""
 
 
 def _get_credentials() -> Credentials:
@@ -446,6 +455,165 @@ def download_drive_file_bytes(file_id: str, name: str | None = None) -> tuple[by
 
 async def download_drive_file_bytes_async(file_id: str, name: str | None = None) -> tuple[bytes, str]:
     return await asyncio.to_thread(download_drive_file_bytes, file_id, name)
+
+
+def _filename_with_pdf_ext(name: str) -> str:
+    title = (name or "").strip() or "document"
+    if title.lower().endswith(".pdf"):
+        return title
+    return f"{title}.pdf"
+
+
+def _export_drive_bytes(service, file_id: str, name: str, export_mime: str) -> bytes:
+    try:
+        content = service.files().export_media(fileId=file_id, mimeType=export_mime).execute()
+        if not isinstance(content, bytes):
+            content = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        if len(content) > MAX_DRIVE_DOWNLOAD_BYTES:
+            raise DriveClientError(
+                f"File {name} exceeds max download size "
+                f"({MAX_DRIVE_DOWNLOAD_BYTES // (1024 * 1024)} MB)"
+            )
+        return content
+    except DriveClientError:
+        raise
+    except Exception as e:
+        raise DriveClientError(f"Export failed for {name}: {e}") from e
+
+
+def _drive_file_metadata(service, file_id: str) -> dict:
+    try:
+        return (
+            service.files()
+            .get(fileId=file_id, fields="id,name,mimeType,size", supportsAllDrives=True)
+            .execute()
+        )
+    except DriveClientError:
+        raise
+    except Exception as e:
+        raise DriveClientError(f"Could not get file {file_id}: {e}") from e
+
+
+def _reject_if_over_cap(meta: dict, name: str) -> None:
+    """Refuse a binary whose Drive `size` is already over the cap, before any body read."""
+    raw = meta.get("size")
+    if raw is None:
+        return
+    try:
+        size = int(raw)
+    except (TypeError, ValueError):
+        return
+    if size > MAX_DRIVE_DOWNLOAD_BYTES:
+        raise DriveFileTooLargeError(
+            f"File {name} exceeds max download size "
+            f"({MAX_DRIVE_DOWNLOAD_BYTES // (1024 * 1024)} MB)"
+        )
+
+
+def describe_drive_source_download(
+    file_id: str, name: str | None = None
+) -> tuple[str, str, bool]:
+    """Return (mime, download_filename, export_as_pdf) after a size check.
+
+    Raises DriveFileTooLargeError before the file body is requested.
+    """
+    creds = _get_credentials()
+    service = _build_service(creds)
+    meta = _drive_file_metadata(service, file_id)
+    mime = meta.get("mimeType") or "application/octet-stream"
+    title = meta.get("name") or name or file_id
+    _reject_if_over_cap(meta, title)
+    if mime == GOOGLE_DOCS_MIME:
+        return PDF_MIME, _filename_with_pdf_ext(title), True
+    return mime, title, False
+
+
+def _iter_media_chunks(request, name: str) -> Iterator[bytes]:
+    """Yield ~1 MB chunks from a Drive media request. Stops before passing the size cap."""
+    buf = io.BytesIO()
+    downloader = MediaIoBaseDownload(buf, request, chunksize=DRIVE_STREAM_CHUNK_BYTES)
+    sent = 0
+    done = False
+    try:
+        while not done:
+            _, done = downloader.next_chunk()
+            buf.seek(0)
+            data = buf.read()
+            buf.seek(0)
+            buf.truncate(0)
+            if not data:
+                continue
+            if sent + len(data) > MAX_DRIVE_DOWNLOAD_BYTES:
+                raise DriveFileTooLargeError(
+                    f"File {name} exceeds max download size "
+                    f"({MAX_DRIVE_DOWNLOAD_BYTES // (1024 * 1024)} MB)"
+                )
+            sent += len(data)
+            yield data
+    except DriveClientError:
+        raise
+    except Exception as e:
+        raise DriveClientError(f"Download failed for {name}: {e}") from e
+
+
+def iter_drive_source_chunks(file_id: str, *, export_pdf: bool) -> Iterator[bytes]:
+    """Stream a Drive file (or a Google Doc exported as PDF) in ~1 MB chunks."""
+    creds = _get_credentials()
+    service = _build_service(creds)
+    if export_pdf:
+        meta = _drive_file_metadata(service, file_id)
+        title = meta.get("name") or file_id
+        request = service.files().export_media(fileId=file_id, mimeType=EXPORT_MIME_PDF)
+        yield from _iter_media_chunks(request, title)
+        return
+    request = service.files().get_media(fileId=file_id)
+    yield from _iter_media_chunks(request, file_id)
+
+
+def lookup_drive_file_sizes(file_ids: list[str]) -> dict[str, tuple[int | None, str]]:
+    """Map file id -> (size bytes or None, mime). Omits ids whose metadata lookup failed.
+
+    Native Google files often have no `size`. Binary files should report one.
+    """
+    if not file_ids:
+        return {}
+    creds = _get_credentials()
+    service = _build_service(creds)
+    out: dict[str, tuple[int | None, str]] = {}
+    for fid in file_ids:
+        try:
+            meta = _drive_file_metadata(service, fid)
+        except DriveClientError as e:
+            logger.warning("Could not stat Drive file %s: %s", fid, e)
+            continue
+        raw = meta.get("size")
+        try:
+            size = int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            size = None
+        out[fid] = (size, meta.get("mimeType") or "")
+    return out
+
+
+def download_drive_source_file(file_id: str, name: str | None = None) -> tuple[bytes, str, str]:
+    """Download a Drive file for the user: original bytes, or Google Doc exported as PDF.
+
+    Returns (bytes, mime_type, download_filename).
+    """
+    creds = _get_credentials()
+    service = _build_service(creds)
+    try:
+        meta = _drive_file_metadata(service, file_id)
+    except DriveClientError:
+        raise
+    mime = meta.get("mimeType") or "application/octet-stream"
+    title = meta.get("name") or name or file_id
+    _reject_if_over_cap(meta, title)
+    if mime == GOOGLE_DOCS_MIME:
+        data = _export_drive_bytes(service, file_id, title, EXPORT_MIME_PDF)
+        return data, PDF_MIME, _filename_with_pdf_ext(title)
+    data = _download_drive_bytes(service, file_id, title)
+    return data, mime, title
 
 
 def _list_files_for_query(service, q: str, fields: str) -> list[dict]:

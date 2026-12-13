@@ -7,6 +7,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
+from app.config import RAG_MIN_RELEVANCE_SCORE
 from app.models import RetrievedChunk
 from app.db import get_document_source_fields, get_embeddings_for_retrieval, retrieve_top_k_pg, retrieve_top_k_lexical_pg
 from app.similarity import cosine_similarity
@@ -14,10 +15,24 @@ from app.source_url import resolved_source_url
 
 
 def retrieve_top_k(
-    conn, query_vec, top_k, doc_id=None, embedding_model: str | None = None
+    conn,
+    query_vec,
+    top_k,
+    doc_id=None,
+    embedding_model: str | None = None,
+    report_type: str | None = None,
+    untyped_only: bool = False,
 ) -> list[RetrievedChunk]:
     """Postgres similarity search over the shared library; returns top_k chunks as RetrievedChunk."""
-    rows = retrieve_top_k_pg(conn, query_vec, top_k, doc_id, embedding_model=embedding_model)
+    rows = retrieve_top_k_pg(
+        conn,
+        query_vec,
+        top_k,
+        doc_id,
+        embedding_model=embedding_model,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
     return [
         RetrievedChunk(
             chunk_id=chunk_id,
@@ -28,8 +43,9 @@ def retrieve_top_k(
             source=src,
             source_url=resolved_source_url(src, doc_id_val, src_url),
             section_label=section_label,
+            report_type=report_type_val,
         )
-        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label in rows
+        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label, report_type_val in rows
     ]
 
 
@@ -105,17 +121,23 @@ _QUOTE_CHARS = "\"\u201c\u201d'\u2018\u2019"
 # Polite openers that precede provide/give/show/find/tell (will/can you please…).
 _POLITE_OPENER = r"(?:(?:will|would|can|could)\s+you\s+)?(?:please\s+)?"
 
+# Nouns that request excerpts rather than naming a storm-damage topic.
+_REQUEST_NOUNS = r"quotes?|text|passages?|excerpts?|info(?:rmation)?|details?|examples?"
+
 # Instructional wrappers that dilute embeddings / AND-kill lexical search.
 # Conservative: do not strip "What … was found at …" gold-style questions.
 _INSTRUCTIONAL_PREFIX = re.compile(
     r"^(?:"
     rf"{_POLITE_OPENER}(?:provide|give|show|find)\s+"
-    r"(?:quotes?|text|passages?|excerpts?|info(?:rmation)?|details?|examples?)?\s*"
+    rf"(?:{_REQUEST_NOUNS})?\s*"
     r"(?:about|on|regarding|for|from(?:\s+a\s+report)?(?:\s+about)?)?\s*"
     r"|"
     rf"{_POLITE_OPENER}tell\s+me\s+(?:more\s+)?(?:about\s+)?"
     r"|"
-    r"looking\s+for\s+(?:quotes?|info(?:rmation)?|text|passages?)?\s*(?:about|on)?\s*"
+    rf"looking\s+for\s+(?:{_REQUEST_NOUNS})?\s*(?:about|on)?\s*"
+    r"|"
+    # Mid/shorthand: "quotes about hail damage" (no provide/give verb).
+    rf"(?:{_REQUEST_NOUNS})\s+(?:about|on|regarding|for)\s+"
     r"|"
     r"(?:any\s+)?(?:signs|evidence)\s+of\s+"
     r")",
@@ -128,14 +150,49 @@ _CORPUS_FILLER_SUFFIX = re.compile(
     re.IGNORECASE,
 )
 
+# Trailing request fillers: "hail damage quote please", "hail damage quotes".
+_REQUEST_FILLER_SUFFIX = re.compile(
+    rf"\s+(?:(?:{_REQUEST_NOUNS})(?:\s+please)?|please)\s*$",
+    re.IGNORECASE,
+)
+
+
+# A reply that only asks for another batch, with no new topic words.
+_CONTINUATION_ONLY = re.compile(
+    r"(?:more(?:\s+like\s+(?:this|these|that|those))?|"
+    r"different(?:\s+(?:ones|properties|reports|passages|examples))?|"
+    r"others?|other(?:\s+(?:ones|properties|reports|examples|passages))?|"
+    r"another|give me more|show(?:\s+me)?\s+more)\.?",
+    re.IGNORECASE,
+)
+
+
+def retrieval_text_for_follow_up(question: str, follow_up: str | None) -> str:
+    """Text to embed for a reply.
+
+    Short continuations ("more", "different properties") stay on the original
+    question. A reply that names a further constraint is appended, and the
+    caller still runs ``normalize_retrieval_query`` so request wording drops out.
+    """
+    base = (question or "").strip()
+    extra = (follow_up or "").strip()
+    if not extra or _CONTINUATION_ONLY.fullmatch(extra):
+        return base
+    extra_topic = normalize_retrieval_query(extra)
+    if not extra_topic:
+        return base
+    if not base:
+        return extra_topic
+    return f"{base}\n{extra_topic}"
+
 
 def normalize_retrieval_query(question: str) -> str:
     """Topic text for embed + lexical search (prompt still uses the original question).
 
     Prefer explicit quoted phrases; otherwise strip a small set of instructional
-    prefixes and trailing corpus fillers so hybrid cosine stays above the relevance
-    gate for in-corpus topics (and short topics can route to lexical via auto).
-    Returns the original string when stripping would empty it.
+    prefixes and trailing corpus / request fillers so hybrid cosine stays above the
+    relevance gate for in-corpus topics (and short topics can route to lexical via
+    auto). Returns the original string when stripping would empty it.
     """
     text = (question or "").strip()
     if not text:
@@ -146,6 +203,7 @@ def normalize_retrieval_query(question: str) -> str:
         return " ".join(phrases)
     stripped = _INSTRUCTIONAL_PREFIX.sub("", text, count=1)
     stripped = _CORPUS_FILLER_SUFFIX.sub("", stripped)
+    stripped = _REQUEST_FILLER_SUFFIX.sub("", stripped)
     stripped = re.sub(r"\s+", " ", stripped).strip()
     return stripped if stripped else text
 
@@ -161,13 +219,25 @@ def lexical_query_text(question: str) -> str:
 
 
 def retrieve_top_k_lexical(
-    conn, query_text: str, top_k: int, doc_id: str | None = None
+    conn,
+    query_text: str,
+    top_k: int,
+    doc_id: str | None = None,
+    report_type: str | None = None,
+    untyped_only: bool = False,
 ) -> list[RetrievedChunk]:
     """Postgres full-text (lexical) search; returns top_k chunks as RetrievedChunk.
 
     score is ts_rank (NOT comparable to the cosine scores from retrieve_top_k).
     """
-    rows = retrieve_top_k_lexical_pg(conn, query_text, top_k, doc_id)
+    rows = retrieve_top_k_lexical_pg(
+        conn,
+        query_text,
+        top_k,
+        doc_id,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
     return [
         RetrievedChunk(
             chunk_id=chunk_id,
@@ -178,8 +248,9 @@ def retrieve_top_k_lexical(
             source=src,
             source_url=resolved_source_url(src, doc_id_val, src_url),
             section_label=section_label,
+            report_type=report_type_val,
         )
-        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label in rows
+        for chunk_id, doc_id_val, score, content, title, src, src_url, section_label, report_type_val in rows
     ]
 
 @dataclass
@@ -198,6 +269,56 @@ class FusedHit:
     lexical_score: float | None = None
     vector_rank: int | None = None
     lexical_rank: int | None = None
+
+
+@dataclass
+class HybridRelevance:
+    """Outcome of the cosine gate on one fused list.
+
+    ``rescued`` is true only when every cosine was below the threshold and the
+    lexical arm still matched, so those keyword hits were kept and vector-only
+    neighbors were dropped. ``blocked`` is the hard refuse: weak cosine and no
+    lexical hit.
+    """
+
+    chunks: list[RetrievedChunk]
+    blocked: bool
+    top_cosine: float | None
+    rescued: bool
+
+
+def apply_hybrid_relevance_gate(fused: list[FusedHit]) -> HybridRelevance:
+    """Keep a hybrid list the cosine gate would otherwise wipe out, when lexical matched.
+
+    A cosine at or above ``RAG_MIN_RELEVANCE_SCORE`` returns the full fused list.
+    Below that, chunks with a lexical score stay and vector-only chunks are dropped.
+    No lexical hit means a hard refuse. ``ts_rank`` is not a threshold: presence on
+    the lexical arm is the signal, because that arm already required a ``@@`` match.
+    An empty cosine list is not a block (every hit was lexical-only).
+    """
+    cosine_scores = [hit.cosine_score for hit in fused if hit.cosine_score is not None]
+    top_cosine = max(cosine_scores) if cosine_scores else None
+    if top_cosine is None or top_cosine >= RAG_MIN_RELEVANCE_SCORE:
+        return HybridRelevance(
+            chunks=[hit.chunk for hit in fused],
+            blocked=False,
+            top_cosine=top_cosine,
+            rescued=False,
+        )
+    lexical_hits = [hit for hit in fused if hit.lexical_score is not None]
+    if lexical_hits:
+        return HybridRelevance(
+            chunks=[hit.chunk for hit in lexical_hits],
+            blocked=False,
+            top_cosine=top_cosine,
+            rescued=True,
+        )
+    return HybridRelevance(
+        chunks=[],
+        blocked=True,
+        top_cosine=top_cosine,
+        rescued=False,
+    )
 
 
 def _rrf_fuse(
@@ -257,14 +378,32 @@ def retrieve_top_k_hybrid(
     embedding_model: str | None = None,
     candidate_k: int | None = None,
     rrf_k: int = 60,
+    report_type: str | None = None,
+    untyped_only: bool = False,
 ) -> list[FusedHit]:
     """Hybrid retrieval: fuse vector + lexical results with RRF, return top_k FusedHits.
 
     Pulls a larger candidate pool from each retriever (``candidate_k``) so the
     fusion has room to rerank, then trims to ``top_k``. Each FusedHit carries the
     RRF score plus the cosine/ts_rank components for metrics and debugging.
+    ``report_type`` restricts both retrievers to that document type before fusion.
     """
     pool = candidate_k or max(top_k * 4, 20)
-    vector_hits = retrieve_top_k(conn, query_vec, pool, doc_id, embedding_model=embedding_model)
-    lexical_hits = retrieve_top_k_lexical(conn, query_text, pool, doc_id)
+    vector_hits = retrieve_top_k(
+        conn,
+        query_vec,
+        pool,
+        doc_id,
+        embedding_model=embedding_model,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
+    lexical_hits = retrieve_top_k_lexical(
+        conn,
+        query_text,
+        pool,
+        doc_id,
+        report_type=report_type,
+        untyped_only=untyped_only,
+    )
     return _rrf_fuse(vector_hits, lexical_hits, top_k, k=rrf_k)

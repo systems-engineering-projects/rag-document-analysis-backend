@@ -19,8 +19,8 @@ ENV HF_HOME=/app/hf-cache \
     PIP_DEFAULT_TIMEOUT=300 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Skip ~2GB torch/sentence-transformers bake when RERANK_ENABLED=0 (prod + demo default).
-# Rebuild with --build-arg SKIP_RERANK=0 if you enable reranking in production.
+# Skip ~2GB torch/sentence-transformers bake unless SKIP_RERANK=0.
+# Live and demo Render env set SKIP_RERANK=1 (passed as a Docker build-arg).
 ARG SKIP_RERANK=1
 
 RUN pip install --no-cache-dir --upgrade pip setuptools wheel
@@ -28,6 +28,14 @@ COPY requirements.txt .
 # Install everything except sentence-transformers first (smaller, more reliable on Render).
 RUN grep -v '^sentence-transformers' requirements.txt > /tmp/requirements-base.txt && \
     pip install --no-cache-dir -r /tmp/requirements-base.txt
+
+# Chromium for county property-appraiser screenshots (bounded Playwright scrape).
+# Playwright's driver is a Node binary that needs libatomic before `install` can run.
+ENV PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m playwright install --with-deps chromium \
+    && chmod -R a+rX /ms-playwright
 
 # Optional reranker stack: heavy downloads often flake on free-tier builders (broken pipe).
 RUN if [ "$SKIP_RERANK" != "1" ]; then \

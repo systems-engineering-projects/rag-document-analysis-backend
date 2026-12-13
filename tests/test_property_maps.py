@@ -103,6 +103,7 @@ def test_property_map_metadata_from_result() -> None:
 
 def test_geocode_address_success(monkeypatch: pytest.MonkeyPatch, geocode_payload: dict) -> None:
     monkeypatch.setattr("app.report_writer.property_maps.GOOGLE_MAPS_API_KEY", "test-key")
+    monkeypatch.setattr("app.report_writer.property_maps.GOOGLE_MAPS_HTTP_REFERER", "")
 
     mock_resp = MagicMock()
     mock_resp.status_code = 200
@@ -119,6 +120,69 @@ def test_geocode_address_success(monkeypatch: pytest.MonkeyPatch, geocode_payloa
     assert result.latitude == 26.33
     assert result.longitude == -81.81
     assert "Testville" in result.resolved_address
+    assert mock_client.get.call_args.kwargs["headers"] == {}
+
+
+def test_geocode_sends_referer_only_when_explicit(monkeypatch: pytest.MonkeyPatch, geocode_payload: dict) -> None:
+    monkeypatch.setattr("app.report_writer.property_maps.GOOGLE_MAPS_API_KEY", "test-key")
+    monkeypatch.setattr(
+        "app.report_writer.property_maps.GOOGLE_MAPS_HTTP_REFERER",
+        "https://rag-document-analysis-backend.onrender.com",
+    )
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = geocode_payload
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(return_value=mock_resp)
+    monkeypatch.setattr(
+        "app.report_writer.property_maps.get_async_client",
+        lambda: mock_client,
+    )
+
+    asyncio.run(geocode_address("100 Example Lane, Testville, FL"))
+    headers = mock_client.get.call_args.kwargs["headers"]
+    assert headers["Referer"] == "https://rag-document-analysis-backend.onrender.com/"
+    assert headers["Origin"] == "https://rag-document-analysis-backend.onrender.com"
+
+
+def test_normalize_maps_referer_rejects_malformed() -> None:
+    from app.report_writer.property_maps import _normalize_maps_referer
+
+    assert _normalize_maps_referer("https:/rag-document-analysis-backend.onrender.com") is None
+    assert _normalize_maps_referer("https://rag-document-analysis-backend.onrender.com/") == (
+        "https://rag-document-analysis-backend.onrender.com"
+    )
+
+
+def test_geocode_address_rewrites_key_restriction_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi import HTTPException
+
+    monkeypatch.setattr("app.report_writer.property_maps.GOOGLE_MAPS_API_KEY", "test-key")
+
+    mock_resp = MagicMock()
+    mock_resp.status_code = 200
+    mock_resp.json.return_value = {
+        "status": "REQUEST_DENIED",
+        "error_message": (
+            "This IP, site or mobile application is not authorized to use this API key. "
+            "Request received from IP address 74.220.48.176, with empty referer"
+        ),
+    }
+    mock_client = MagicMock()
+    mock_client.get = AsyncMock(return_value=mock_resp)
+    monkeypatch.setattr(
+        "app.report_writer.property_maps.get_async_client",
+        lambda: mock_client,
+    )
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(geocode_address("100 Example Lane, Testville, FL"))
+    assert exc_info.value.status_code == 502
+    assert "restricted" in str(exc_info.value.detail).lower()
+    assert "GOOGLE_MAPS_HTTP_REFERER" in str(exc_info.value.detail)
 
 
 def test_fetch_property_maps_persists_images(
@@ -236,7 +300,7 @@ def test_property_map_image_clears_stale_path_on_missing_file(
     from unittest.mock import patch
 
     import app.main as main
-    from app.auth import get_current_user
+    from app.auth import get_current_user, get_report_writer_user
 
     claim = {
         **sample_claim,
@@ -263,6 +327,7 @@ def test_property_map_image_clears_stale_path_on_missing_file(
         raise FileNotFoundError("missing")
 
     main.app.dependency_overrides[get_current_user] = lambda: "test-user"
+    main.app.dependency_overrides[get_report_writer_user] = lambda: "test-user"
     client = TestClient(main.app)
     try:
         with (
@@ -280,6 +345,7 @@ def test_property_map_image_clears_stale_path_on_missing_file(
         assert "property_map_satellite_path" not in updates[0]
     finally:
         main.app.dependency_overrides.pop(get_current_user, None)
+        main.app.dependency_overrides.pop(get_report_writer_user, None)
 
 
 def test_with_conn_maps_pool_exhausted_to_503() -> None:

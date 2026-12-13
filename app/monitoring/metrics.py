@@ -126,6 +126,13 @@ RAG_RETRIEVAL_TOP_RRF = Histogram(
     buckets=_RRF_BUCKETS,
 )
 
+RAG_LEXICAL_RESCUE_TOTAL = Counter(
+    "rag_lexical_rescue_total",
+    "Hybrid asks where every cosine was below the relevance gate and lexical "
+    "matches were kept instead of a hard refuse.",
+    ["endpoint"],
+)
+
 RAG_NO_CONTEXT_RESPONSE_TOTAL = Counter(
     "rag_no_context_response_total",
     'Responses using the fixed "no relevant context" path (empty chunk list).',
@@ -206,6 +213,11 @@ def record_hybrid_scores(
         )
     if rrf_scores:
         RAG_RETRIEVAL_TOP_RRF.labels(endpoint=endpoint).observe(max(0.0, rrf_scores[0]))
+
+
+def record_lexical_rescue(endpoint: str) -> None:
+    """Count one hybrid ask that kept lexical hits after a weak cosine."""
+    RAG_LEXICAL_RESCUE_TOTAL.labels(endpoint=endpoint).inc()
 
 
 def record_lexical_scores(endpoint: str, scores: list[float]) -> None:
