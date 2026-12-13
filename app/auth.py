@@ -14,7 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import PyJWKClient
 
 from app.config import SUPABASE_JWT_SECRET, SUPABASE_URL
-from app.demo import DEMO_GUEST_USER_ID, demo_anonymous_enabled, is_demo_mode
+from app.demo import DEMO_GUEST_USER_ID, demo_anonymous_enabled
 
 logger = logging.getLogger(__name__)
 security = HTTPBearer(auto_error=False)
@@ -102,9 +102,7 @@ def get_current_user(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Supabase Auth not configured (set SUPABASE_URL and/or SUPABASE_JWT_SECRET)",
         )
-    token = None
-    if credentials:
-        token = credentials.credentials
+    token = _bearer_token(request, credentials)
     if not token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -134,7 +132,21 @@ def get_current_user(
             detail="Invalid token (no sub)",
             headers={"WWW-Authenticate": "Bearer"},
         )
+    request.state.db_tenant = "prod"
     return sub
+
+
+def _bearer_token(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials | None,
+) -> str | None:
+    if credentials and credentials.credentials:
+        return credentials.credentials
+    header = (request.headers.get("authorization") or "").strip()
+    if header.lower().startswith("bearer "):
+        token = header[7:].strip()
+        return token or None
+    return None
 
 
 def get_ask_user(
@@ -142,18 +154,34 @@ def get_ask_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)] = None,
 ) -> str:
     """
-    FastAPI dependency for /ask routes. In demo anonymous mode, missing auth yields a guest id.
-    Otherwise requires a valid Supabase JWT (same as get_current_user).
+    FastAPI dependency for /ask routes. When guest Search is enabled, missing auth
+    yields a guest id (demo corpus). A valid TrueDB JWT uses the prod pool.
     """
-    if is_demo_mode() and demo_anonymous_enabled():
-        token = credentials.credentials if credentials else None
+    if demo_anonymous_enabled():
+        token = _bearer_token(request, credentials)
         if token:
-            try:
-                payload = verify_supabase_token(token)
-                sub = payload.get("sub")
-                if sub:
-                    return sub
-            except jwt.InvalidTokenError:
-                pass
+            return get_current_user(request, credentials)
+        request.state.db_tenant = "demo"
         return DEMO_GUEST_USER_ID
-    return get_current_user(request, credentials)
+    user_id = get_current_user(request, credentials)
+    request.state.db_tenant = "prod"
+    return user_id
+
+
+def get_report_writer_user(
+    request: Request,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)] = None,
+) -> str:
+    """
+    FastAPI dependency for Report Writer. Guests use the demo corpus sample claim.
+    A valid TrueDB JWT uses the prod pool.
+    """
+    if demo_anonymous_enabled():
+        token = _bearer_token(request, credentials)
+        if token:
+            return get_current_user(request, credentials)
+        request.state.db_tenant = "demo"
+        return DEMO_GUEST_USER_ID
+    user_id = get_current_user(request, credentials)
+    request.state.db_tenant = "prod"
+    return user_id

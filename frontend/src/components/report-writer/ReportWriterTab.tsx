@@ -1,24 +1,32 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type CSSProperties } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import {
   createClaim,
   deleteClaim,
+  downloadClaimPdf,
   exportClaimDocx,
   getClaim,
+  importJobPackage,
+  listClaimImages,
   listClaims,
   listReportTypes,
   listRuns,
   updateClaim,
   updateSection,
 } from '../../api/reportWriter'
-import type { Claim } from '../../types'
+import type { Claim, DocumentLayout } from '../../types'
 import { composeFullAddress } from '../../lib/address'
 import {
   canGenerateFromDraft,
   generateTitleFromBlockers,
   getGenerateBlockers,
 } from '../../lib/reportWriterGenerate'
+import {
+  claimHasGeneratedContent,
+  defaultReportWriterWorkspace,
+  type ReportWriterWorkspace,
+} from '../../lib/reportWriterWorkspace'
 import { useClaimPdfPreview } from '../../hooks/useClaimPdfPreview'
 import { useClaimPhotoSync } from '../../hooks/useClaimPhotoSync'
 import { useClaimWeather, clearWeatherMetadata } from '../../hooks/useClaimWeather'
@@ -27,10 +35,16 @@ import {
   clearHistoricalAerialsMetadata,
 } from '../../hooks/useHistoricalAerials'
 import { usePropertyMap, clearPropertyMapMetadata } from '../../hooks/usePropertyMap'
+import {
+  usePropertyAppraiser,
+  clearPropertyAppraiserMetadata,
+} from '../../hooks/usePropertyAppraiser'
 import { useReportWriterStream } from '../../hooks/useReportWriterStream'
+import { useAuth } from '../../context/AuthContext'
 import { ClaimForm } from './ClaimForm'
 import { ClaimList } from './ClaimList'
-import { DraftEditor } from './DraftEditor'
+import { DocumentCanvas } from './DocumentCanvas'
+import { PhotoFolderPanel } from './PhotoFolderPanel'
 import { GeneratePrerequisitesBanner } from './GeneratePrerequisitesBanner'
 import { GenerationProgress } from './GenerationProgress'
 import { PhotoAnalysisBanner } from './PhotoAnalysisBanner'
@@ -47,10 +61,43 @@ const emptyClaim = (): Claim => ({
   sections: {},
 })
 
+const WORKSPACE_TABS: { id: ReportWriterWorkspace; label: string }[] = [
+  { id: 'intake', label: 'Starting data' },
+  { id: 'photos', label: 'Photos' },
+  { id: 'report', label: 'Report' },
+]
+
+const tabBtn = (active: boolean): CSSProperties => ({
+  padding: '6px 12px',
+  borderRadius: 6,
+  border: active ? '2px solid var(--app-primary)' : '1px solid var(--app-border)',
+  background: active ? 'var(--app-bg)' : 'transparent',
+  color: active ? 'var(--app-primary)' : 'var(--app-text)',
+  fontWeight: active ? 600 : 400,
+  cursor: 'pointer',
+  fontSize: 13,
+})
+
+const primaryBtn = (disabled: boolean): CSSProperties => ({
+  padding: '8px 16px',
+  borderRadius: 6,
+  border: 'none',
+  background: 'var(--app-primary)',
+  color: 'var(--app-on-primary)',
+  cursor: disabled ? 'not-allowed' : 'pointer',
+  opacity: disabled ? 0.6 : 1,
+  fontSize: 13,
+  fontWeight: 600,
+})
+
 export function ReportWriterTab() {
   const queryClient = useQueryClient()
-  const [activeId, setActiveId] = useState<string | null>(null)
+  const { session, publicConfig } = useAuth()
+  const demoSample = !session && (!!publicConfig?.demo_anonymous || !!publicConfig?.demo_mode)
+  const [pickedId, setActiveId] = useState<string | null>(null)
   const [localDraft, setLocalDraft] = useState<Claim | null>(null)
+  const [workspace, setWorkspace] = useState<ReportWriterWorkspace | null>(null)
+  const [workspaceForId, setWorkspaceForId] = useState<string | null>(null)
   const {
     modalOpen: pdfModalOpen,
     iframeUrl: pdfIframeUrl,
@@ -60,6 +107,7 @@ export function ReportWriterTab() {
     invalidate: invalidatePdfPreview,
     cancel: cancelPdfPreview,
     closePreview: closePdfPreview,
+    refreshLive: refreshPdfLive,
   } = useClaimPdfPreview()
   const {
     state: genState,
@@ -69,17 +117,25 @@ export function ReportWriterTab() {
     cancel: cancelGeneration,
     reset: resetStream,
   } = useReportWriterStream()
-  const photoSync = useClaimPhotoSync(activeId)
 
   const reportTypesQuery = useQuery({
     queryKey: ['report-writer-types'],
     queryFn: listReportTypes,
   })
 
-  const { data: claims = [], isLoading: claimsLoading } = useQuery({
+  const {
+    data: claims = [],
+    isLoading: claimsLoading,
+    error: claimsError,
+  } = useQuery({
     queryKey: ['report-writer-claims'],
     queryFn: listClaims,
   })
+
+  const activeId =
+    pickedId ??
+    (demoSample && !claimsLoading && claims[0] ? claims[0].claim_id : null)
+  const photoSync = useClaimPhotoSync(activeId)
 
   const claimQuery = useQuery({
     queryKey: ['report-writer-claim', activeId],
@@ -95,12 +151,36 @@ export function ReportWriterTab() {
 
   const draft = localDraft ?? claimQuery.data ?? emptyClaim()
   const fullAddress = composeFullAddress(draft.property_metadata ?? {})
+  const externalLookupAddress = demoSample ? '' : fullAddress
   const reportTypes = reportTypesQuery.data ?? []
   const activeReportType = reportTypes.find(t => t.id === draft.property_metadata?.report_type)
   const sectionKeys = activeReportType?.sections.map(s => s.key) ?? []
-  const hasGeneratedContent = Object.values(draft.sections ?? {}).some(s => (s.content ?? '').trim())
+  const hasGeneratedContent = claimHasGeneratedContent(draft.sections)
   const generateBlockers = getGenerateBlockers(draft)
   const canGenerate = canGenerateFromDraft(draft)
+
+  if (activeId !== workspaceForId) {
+    setWorkspaceForId(activeId)
+    setWorkspace(null)
+  } else if (generating && workspace !== 'report') {
+    setWorkspace('report')
+  } else if (
+    workspace === null &&
+    activeId &&
+    claimQuery.data?.claim_id === activeId
+  ) {
+    setWorkspace(
+      defaultReportWriterWorkspace({
+        hasGeneratedContent: claimHasGeneratedContent(claimQuery.data.sections),
+        generating: false,
+      }),
+    )
+  }
+
+  useEffect(() => {
+    if (!activeId || workspace !== 'report') return
+    void refreshPdfLive(activeId)
+  }, [activeId, workspace, refreshPdfLive])
 
   const updateDraft = useCallback(
     (updater: (prev: Claim) => Claim) => {
@@ -133,7 +213,7 @@ export function ReportWriterTab() {
 
   const propertyMap = usePropertyMap({
     claimId: activeId,
-    address: fullAddress,
+    address: externalLookupAddress,
     metadata: draft.property_metadata ?? {},
     onMetadataPatch: patch =>
       updateDraft(prev => {
@@ -151,9 +231,29 @@ export function ReportWriterTab() {
       })),
   })
 
+  const propertyAppraiser = usePropertyAppraiser({
+    claimId: activeId,
+    address: externalLookupAddress,
+    metadata: draft.property_metadata ?? {},
+    onMetadataPatch: patch =>
+      updateDraft(prev => {
+        const nextMeta = { ...prev.property_metadata }
+        for (const [k, v] of Object.entries(patch)) {
+          if (v === '') delete nextMeta[k]
+          else if (v !== undefined) nextMeta[k] = v
+        }
+        return { ...prev, property_metadata: nextMeta }
+      }),
+    onPropertyAppraiserClear: () =>
+      updateDraft(prev => ({
+        ...prev,
+        property_metadata: clearPropertyAppraiserMetadata(prev.property_metadata ?? {}),
+      })),
+  })
+
   const historicalAerials = useHistoricalAerials({
     claimId: activeId,
-    address: fullAddress,
+    address: externalLookupAddress,
     stormDate: draft.property_metadata?.storm_date ?? '',
     stormDateIso: draft.property_metadata?.storm_date_iso ?? '',
     metadata: draft.property_metadata ?? {},
@@ -195,7 +295,26 @@ export function ReportWriterTab() {
     },
   })
 
+  const importMutation = useMutation({
+    mutationFn: (file: File) => importJobPackage(file),
+    onSuccess: data => {
+      queryClient.invalidateQueries({ queryKey: ['report-writer-claims'] })
+      setLocalDraft(null)
+      setActiveId(data.claim_id)
+      queryClient.invalidateQueries({ queryKey: ['report-writer-images', data.claim_id] })
+    },
+  })
+
+  const imagesQuery = useQuery({
+    queryKey: ['report-writer-images', activeId],
+    queryFn: () => listClaimImages(activeId!),
+    enabled: !!activeId,
+  })
+
+  const layoutSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pdfLiveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const sectionSaveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
+  const importInputRef = useRef<HTMLInputElement>(null)
 
   const flushPendingSectionSaves = useCallback(async () => {
     if (!activeId) return
@@ -220,7 +339,6 @@ export function ReportWriterTab() {
 
   const handleSectionChange = useCallback(
     (key: string, content: string) => {
-      invalidatePdfPreview()
       updateDraft(prev => ({
         ...prev,
         sections: {
@@ -232,10 +350,43 @@ export function ReportWriterTab() {
       const timers = sectionSaveTimers.current
       if (timers[key]) clearTimeout(timers[key])
       timers[key] = setTimeout(() => {
-        updateSection(activeId, key, content).catch(() => {})
+        updateSection(activeId, key, content)
+          .then(() => {
+            if (pdfLiveTimer.current) clearTimeout(pdfLiveTimer.current)
+            pdfLiveTimer.current = setTimeout(() => {
+              void refreshPdfLive(activeId)
+            }, 600)
+          })
+          .catch(() => {})
       }, 800)
     },
-    [activeId, invalidatePdfPreview, updateDraft],
+    [activeId, refreshPdfLive, updateDraft],
+  )
+
+  const handleLayoutChange = useCallback(
+    (layout: DocumentLayout) => {
+      updateDraft(prev => ({
+        ...prev,
+        property_metadata: { ...prev.property_metadata, document_layout: layout },
+      }))
+      if (!activeId) return
+      if (layoutSaveTimer.current) clearTimeout(layoutSaveTimer.current)
+      layoutSaveTimer.current = setTimeout(() => {
+        const meta = {
+          ...(localDraft ?? claimQuery.data)?.property_metadata,
+          document_layout: layout,
+        }
+        updateClaim(activeId, { property_metadata: meta })
+          .then(() => {
+            if (pdfLiveTimer.current) clearTimeout(pdfLiveTimer.current)
+            pdfLiveTimer.current = setTimeout(() => {
+              void refreshPdfLive(activeId)
+            }, 400)
+          })
+          .catch(() => {})
+      }, 500)
+    },
+    [activeId, claimQuery.data, localDraft, refreshPdfLive, updateDraft],
   )
 
   const handleGenerate = async () => {
@@ -248,6 +399,7 @@ export function ReportWriterTab() {
       )
       if (!ok) return
     }
+    setWorkspace('report')
     await flushPendingSectionSaves()
     await saveMutation.mutateAsync()
     invalidatePdfPreview()
@@ -321,12 +473,39 @@ export function ReportWriterTab() {
           resetStream()
         }}
         onCreate={() => createMutation.mutate()}
+        onImportPackage={() => importInputRef.current?.click()}
+        demoSample={demoSample}
+      />
+      <input
+        ref={importInputRef}
+        type="file"
+        accept=".zip,application/zip"
+        style={{ display: 'none' }}
+        onChange={e => {
+          const file = e.target.files?.[0]
+          e.target.value = ''
+          if (file) importMutation.mutate(file)
+        }}
       />
 
       <div style={{ flex: 1, minWidth: 0 }}>
+        {(claimsError || reportTypesQuery.error || createMutation.error || importMutation.error) && (
+          <p
+            role="alert"
+            style={{ color: 'var(--app-danger)', fontSize: 13, margin: '0 0 12px' }}
+          >
+            {(claimsError instanceof Error && claimsError.message) ||
+              (reportTypesQuery.error instanceof Error && reportTypesQuery.error.message) ||
+              (createMutation.error instanceof Error && createMutation.error.message) ||
+              (importMutation.error instanceof Error && importMutation.error.message) ||
+              'Could not load Report Writer.'}
+          </p>
+        )}
         {!activeId ? (
           <p style={{ color: 'var(--app-text-subtle)', fontSize: 14 }}>
-            Create or select a claim to draft a report from field notes and similar past reports.
+            {demoSample
+              ? 'Loading the sample claim…'
+              : 'Create or select a claim to draft a report from field notes and similar past reports.'}
           </p>
         ) : (
           <>
@@ -341,7 +520,7 @@ export function ReportWriterTab() {
               </button>
               <button
                 type="button"
-                onClick={handleGenerate}
+                onClick={() => void handleGenerate()}
                 disabled={generating || !canGenerate}
                 title={generateTitle}
                 style={{
@@ -356,33 +535,45 @@ export function ReportWriterTab() {
               >
                 {generating ? 'Generating…' : 'Generate draft'}
               </button>
-              <button
-                type="button"
-                disabled={pdfLoading}
-                onClick={() => {
-                  if (!activeId) return
-                  void openPdfPreview(activeId)
-                }}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
-              >
-                {pdfLoading ? 'Loading PDF…' : 'Preview PDF'}
-              </button>
-              {pdfLoading ? (
-                <button
-                  type="button"
-                  onClick={() => cancelPdfPreview()}
-                  style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
-                >
-                  Cancel PDF
-                </button>
+              {workspace === 'report' ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={pdfLoading}
+                    onClick={() => {
+                      if (!activeId) return
+                      void openPdfPreview(activeId)
+                    }}
+                    style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
+                  >
+                    {pdfLoading ? 'Loading PDF…' : 'Preview PDF'}
+                  </button>
+                  {pdfLoading ? (
+                    <button
+                      type="button"
+                      onClick={() => cancelPdfPreview()}
+                      style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
+                    >
+                      Cancel PDF
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => downloadClaimPdf(activeId, draft.title, 'chapter')}
+                    style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
+                  >
+                    Insert chapter PDF
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => exportClaimDocx(activeId, draft.title, 'pages')}
+                    style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
+                  >
+                    Edit in Pages/Word
+                  </button>
+                </>
               ) : null}
-              <button
-                type="button"
-                onClick={() => exportClaimDocx(activeId, draft.title)}
-                style={{ padding: '6px 12px', borderRadius: 6, border: '1px solid var(--app-border)', cursor: 'pointer' }}
-              >
-                Export DOCX
-              </button>
+              {demoSample ? null : (
               <button
                 type="button"
                 onClick={() => {
@@ -397,50 +588,76 @@ export function ReportWriterTab() {
               >
                 Delete
               </button>
+              )}
+            </div>
+
+            <div
+              role="tablist"
+              aria-label="Report writer workspace"
+              style={{ display: 'flex', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}
+            >
+              {WORKSPACE_TABS.map(tab => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={workspace === tab.id}
+                  onClick={() => setWorkspace(tab.id)}
+                  style={tabBtn(workspace === tab.id)}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
 
             <GeneratePrerequisitesBanner blockers={generateBlockers} generating={generating} />
 
-            <PhotoAnalysisBanner
-              hasAddress={!!fullAddress.trim()}
-              hasFolder={!!draft.property_metadata?.drive_photo_folder_id}
-              counts={photoSync.counts}
-              batchStatus={photoSync.batchStatus}
-              syncing={photoSync.syncing}
-              retrying={photoSync.retrying}
-              cancelling={photoSync.cancelling}
-              pollReconnecting={photoSync.pollReconnecting}
-              pollError={photoSync.pollError}
-              onRetryStuck={() => void photoSync.retryStuck()}
-              onCancel={
-                photoSync.batchId && photoSync.analysisActive
-                  ? () => void photoSync.cancelAnalysis()
-                  : undefined
-              }
-            />
+            {workspace === 'photos' ? (
+              <PhotoAnalysisBanner
+                hasAddress={!!fullAddress.trim()}
+                hasFolder={!!draft.property_metadata?.drive_photo_folder_id}
+                counts={photoSync.counts}
+                batchStatus={photoSync.batchStatus}
+                syncing={photoSync.syncing}
+                retrying={photoSync.retrying}
+                cancelling={photoSync.cancelling}
+                pollReconnecting={photoSync.pollReconnecting}
+                pollError={photoSync.pollError}
+                onRetryStuck={() => void photoSync.retryStuck()}
+                onCancel={
+                  photoSync.batchId && photoSync.analysisActive
+                    ? () => void photoSync.cancelAnalysis()
+                    : undefined
+                }
+              />
+            ) : null}
 
-            <GenerationProgress
-              state={genState}
-              onCancel={generating ? () => void handleCancelGeneration() : undefined}
-              cancelling={cancelling}
-            />
+            {workspace === 'report' || generating ? (
+              <GenerationProgress
+                state={genState}
+                onCancel={generating ? () => void handleCancelGeneration() : undefined}
+                cancelling={cancelling}
+              />
+            ) : null}
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 280px', gap: 20 }}>
-              <div style={{ minWidth: 0 }}>
+            {!workspace ? (
+              <p style={{ color: 'var(--app-text-subtle)', fontSize: 14 }}>Loading claim…</p>
+            ) : null}
+
+            {demoSample ? (
+              <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--app-text-muted)' }}>
+                Sample claim on fictional inspection reports. Fields and roof photos are filled in. Generate a draft to see the report.
+              </p>
+            ) : null}
+
+            {workspace === 'intake' ? (
+              <div style={{ maxWidth: 720 }}>
                 <ClaimForm
                   claim={draft}
-                  claimId={activeId}
+                  hideLiveLookups={demoSample}
                   reportTypes={reportTypes}
                   typeLocked={hasGeneratedContent}
                   onChange={patch => updateDraft(prev => ({ ...prev, ...patch, property_metadata: patch.property_metadata ?? prev.property_metadata }))}
-                  onConfirmPhotoSync={handleConfirmPhotoSync}
-                  photoSyncing={photoSync.syncing}
-                  photoSyncError={photoSync.syncError}
-                  photoCounts={photoSync.counts}
-                  onUploadBatchStarted={batchId => {
-                    photoSync.watchBatch(batchId)
-                    void photoSync.refreshCounts()
-                  }}
                   weatherLoading={weather.loading}
                   weatherError={weather.error}
                   weatherOptions={weather.options}
@@ -451,6 +668,11 @@ export function ReportWriterTab() {
                   propertyMapPreview={propertyMap.preview}
                   onRefreshPropertyMap={propertyMap.refresh}
                   onCachedImagesUnavailable={propertyMap.markCachedImagesUnavailable}
+                  propertyAppraiserLoading={propertyAppraiser.loading}
+                  propertyAppraiserError={propertyAppraiser.error}
+                  propertyAppraiserPreview={propertyAppraiser.preview}
+                  onRefreshPropertyAppraiser={propertyAppraiser.refresh}
+                  onPropertyAppraiserCachedUnavailable={propertyAppraiser.markCachedImagesUnavailable}
                   historicalAerialsLoading={historicalAerials.loading}
                   historicalAerialsError={historicalAerials.error}
                   historicalAerialsPreview={historicalAerials.preview}
@@ -458,28 +680,134 @@ export function ReportWriterTab() {
                   onHistoricalAerialsCachedUnavailable={historicalAerials.markCachedImagesUnavailable}
                   onHistoricalAerialIncludeChange={historicalAerials.setInclude}
                   onHistoricalAerialCommentChange={historicalAerials.setComment}
-                  canGenerate={canGenerate}
-                  generating={generating}
-                  onGenerate={() => void handleGenerate()}
-                  generateTitle={generateTitle}
                 />
-                <hr style={{ margin: '20px 0', border: 'none', borderTop: '1px solid var(--app-border)' }} />
-                <DraftEditor
-                  claim={draft}
-                  sections={activeReportType?.sections ?? []}
-                  streamSections={genState.status !== 'idle' ? genState.sections : undefined}
-                  onSectionChange={handleSectionChange}
-                  onRegenerateSection={handleRegenerateSection}
-                  regenerateDisabled={generating}
-                />
+                <div
+                  style={{
+                    marginTop: 16,
+                    padding: '16px 14px',
+                    borderTop: '2px solid var(--app-border)',
+                    borderRadius: 8,
+                    background: 'var(--app-bg-subtle, rgba(0, 0, 0, 0.02))',
+                  }}
+                >
+                  <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--app-text-muted)', lineHeight: 1.5 }}>
+                    Next, add job photos (optional) or generate a draft to edit the report.
+                  </p>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => setWorkspace('photos')}
+                      style={{
+                        padding: '8px 16px',
+                        borderRadius: 6,
+                        border: '1px solid var(--app-border)',
+                        background: 'transparent',
+                        cursor: 'pointer',
+                        fontSize: 13,
+                        fontWeight: 600,
+                      }}
+                    >
+                      Add photos
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleGenerate()}
+                      disabled={generating || !canGenerate}
+                      title={generateTitle}
+                      style={primaryBtn(generating || !canGenerate)}
+                    >
+                      {generating ? 'Generating…' : 'Generate draft'}
+                    </button>
+                  </div>
+                </div>
               </div>
-              <aside>
-                <SourcesPanel sources={sources} />
-                <hr style={{ margin: '16px 0', border: 'none', borderTop: '1px solid var(--app-border)' }} />
-                <h3 style={{ fontSize: 14, margin: '0 0 8px' }}>Run history</h3>
-                <RunHistory runs={runsQuery.data ?? []} />
-              </aside>
-            </div>
+            ) : null}
+
+            {workspace === 'photos' ? (
+              <div style={{ maxWidth: 720 }}>
+                <PhotoFolderPanel
+                  claimId={activeId}
+                  claim={draft}
+                  samplePhotos={demoSample}
+                  onMetadataChange={patch =>
+                    updateDraft(prev => ({
+                      ...prev,
+                      property_metadata: { ...prev.property_metadata, ...patch },
+                    }))
+                  }
+                  onConfirmSync={handleConfirmPhotoSync}
+                  syncing={photoSync.syncing}
+                  syncError={photoSync.syncError}
+                  photoCounts={photoSync.counts}
+                  onUploadBatchStarted={batchId => {
+                    photoSync.watchBatch(batchId)
+                    void photoSync.refreshCounts()
+                  }}
+                />
+                <div style={{ marginTop: 16 }}>
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerate()}
+                    disabled={generating || !canGenerate}
+                    title={generateTitle}
+                    style={primaryBtn(generating || !canGenerate)}
+                  >
+                    {generating ? 'Generating…' : 'Generate draft'}
+                  </button>
+                </div>
+              </div>
+            ) : null}
+
+            {workspace === 'report' ? (
+              <div>
+                <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--app-text-muted)' }}>
+                  {[draft.title || 'Untitled claim', fullAddress.trim() || null].filter(Boolean).join(' · ')}
+                </p>
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 340px), 1fr))',
+                    gap: 16,
+                    alignItems: 'start',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <DocumentCanvas
+                      claim={draft}
+                      sections={activeReportType?.sections ?? []}
+                      images={imagesQuery.data ?? []}
+                      streamSections={genState.status !== 'idle' ? genState.sections : undefined}
+                      onSectionChange={handleSectionChange}
+                      onRegenerateSection={handleRegenerateSection}
+                      regenerateDisabled={generating}
+                      onLayoutChange={handleLayoutChange}
+                    />
+                  </div>
+                  <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 16 }}>
+                    <aside style={{ minWidth: 0 }}>
+                      <h3 style={{ fontSize: 14, margin: '0 0 8px' }}>Live PDF</h3>
+                      {pdfIframeUrl ? (
+                        <iframe
+                          title="Report preview"
+                          src={pdfIframeUrl}
+                          style={{ width: '100%', height: 640, border: '1px solid var(--app-border)', borderRadius: 6, background: '#fff' }}
+                        />
+                      ) : (
+                        <p style={{ fontSize: 12, color: 'var(--app-text-subtle)' }}>
+                          {pdfLoading ? 'Rendering preview…' : 'Save or edit a section to refresh the branded PDF.'}
+                        </p>
+                      )}
+                    </aside>
+                    <aside>
+                      <SourcesPanel sources={sources} />
+                      <hr style={{ margin: '16px 0', border: 'none', borderTop: '1px solid var(--app-border)' }} />
+                      <h3 style={{ fontSize: 14, margin: '0 0 8px' }}>Run history</h3>
+                      <RunHistory runs={runsQuery.data ?? []} />
+                    </aside>
+                  </div>
+                </div>
+              </div>
+            ) : null}
           </>
         )}
       </div>

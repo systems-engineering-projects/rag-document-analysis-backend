@@ -1,7 +1,6 @@
 import { useState } from 'react'
 import type {
   Claim,
-  PhotoAnalysisCounts,
   PropertyMetadata,
   ReportTypeDefinition,
 } from '../../types'
@@ -11,15 +10,16 @@ import {
   setDrivePhotoFolders,
 } from '../../lib/drivePhotoFolders'
 import { AddressFields } from './AddressFields'
-import { PhotoFolderPanel } from './PhotoFolderPanel'
 import { HistoricalAerialsPreview } from './HistoricalAerialsPreview'
 import { PropertyMapPreview } from './PropertyMapPreview'
+import { PropertyAppraiserPreview } from './PropertyAppraiserPreview'
 import { StormPicker } from './StormPicker'
 import { WeatherPicker } from './WeatherPicker'
 import type {
   HistoricalAerialsResponse,
   WeatherOptionsResponse,
   PropertyMapResponse,
+  PropertyAppraiserResponse,
 } from '../../types'
 
 const inputStyle: React.CSSProperties = {
@@ -39,15 +39,9 @@ const stepLegend: React.CSSProperties = {
 
 export function ClaimForm({
   claim,
-  claimId,
   reportTypes,
   typeLocked = false,
   onChange,
-  onConfirmPhotoSync,
-  photoSyncing,
-  photoSyncError,
-  photoCounts,
-  onUploadBatchStarted,
   weatherLoading,
   weatherError,
   weatherOptions,
@@ -58,6 +52,11 @@ export function ClaimForm({
   propertyMapPreview,
   onRefreshPropertyMap,
   onCachedImagesUnavailable,
+  propertyAppraiserLoading,
+  propertyAppraiserError,
+  propertyAppraiserPreview,
+  onRefreshPropertyAppraiser,
+  onPropertyAppraiserCachedUnavailable,
   historicalAerialsLoading,
   historicalAerialsError,
   historicalAerialsPreview,
@@ -65,21 +64,12 @@ export function ClaimForm({
   onHistoricalAerialsCachedUnavailable,
   onHistoricalAerialIncludeChange,
   onHistoricalAerialCommentChange,
-  canGenerate = false,
-  generating = false,
-  onGenerate,
-  generateTitle,
+  hideLiveLookups = false,
 }: {
   claim: Claim
-  claimId: string | null
   reportTypes: ReportTypeDefinition[]
   typeLocked?: boolean
   onChange: (patch: Partial<Pick<Claim, 'title' | 'field_notes' | 'property_metadata'>>) => void
-  onConfirmPhotoSync: () => void
-  photoSyncing: boolean
-  photoSyncError: string | null
-  photoCounts?: PhotoAnalysisCounts | null
-  onUploadBatchStarted?: (batchId: string) => void
   weatherLoading?: boolean
   weatherError?: string | null
   weatherOptions?: WeatherOptionsResponse | null
@@ -90,6 +80,11 @@ export function ClaimForm({
   propertyMapPreview?: PropertyMapResponse | null
   onRefreshPropertyMap?: () => void
   onCachedImagesUnavailable?: () => void
+  propertyAppraiserLoading?: boolean
+  propertyAppraiserError?: string | null
+  propertyAppraiserPreview?: PropertyAppraiserResponse | null
+  onRefreshPropertyAppraiser?: () => void
+  onPropertyAppraiserCachedUnavailable?: () => void
   historicalAerialsLoading?: boolean
   historicalAerialsError?: string | null
   historicalAerialsPreview?: HistoricalAerialsResponse | null
@@ -97,10 +92,7 @@ export function ClaimForm({
   onHistoricalAerialsCachedUnavailable?: () => void
   onHistoricalAerialIncludeChange?: (year: number, include: boolean) => void
   onHistoricalAerialCommentChange?: (comment: string) => void
-  canGenerate?: boolean
-  generating?: boolean
-  onGenerate?: () => void
-  generateTitle?: string
+  hideLiveLookups?: boolean
 }) {
   const meta = claim.property_metadata || {}
   const [stormCustom, setStormCustom] = useState(false)
@@ -176,6 +168,8 @@ export function ClaimForm({
             />
           </label>
         </fieldset>
+        {hideLiveLookups ? null : (
+        <>
         <PropertyMapPreview
           preview={propertyMapPreview ?? null}
           loading={!!propertyMapLoading}
@@ -184,18 +178,16 @@ export function ClaimForm({
           onRefresh={onRefreshPropertyMap ?? (() => {})}
           onCachedImagesUnavailable={onCachedImagesUnavailable}
         />
+        <PropertyAppraiserPreview
+          preview={propertyAppraiserPreview ?? null}
+          loading={!!propertyAppraiserLoading}
+          error={propertyAppraiserError ?? null}
+          onRefresh={onRefreshPropertyAppraiser ?? (() => {})}
+          onCachedImagesUnavailable={onPropertyAppraiserCachedUnavailable}
+        />
+        </>
+        )}
       </div>
-
-      <PhotoFolderPanel
-        claimId={claimId ?? ''}
-        claim={claim}
-        onMetadataChange={updateMetadata}
-        onConfirmSync={onConfirmPhotoSync}
-        syncing={photoSyncing}
-        syncError={photoSyncError}
-        photoCounts={photoCounts}
-        onUploadBatchStarted={onUploadBatchStarted}
-      />
 
       <fieldset
         style={{
@@ -313,10 +305,11 @@ export function ClaimForm({
           metadata={meta}
           loading={!!weatherLoading}
           error={weatherError ?? null}
-          disabled={typeLocked}
-          onRefresh={onRefreshWeather ?? (() => {})}
+          disabled={typeLocked || hideLiveLookups}
+          onRefresh={hideLiveLookups ? () => {} : (onRefreshWeather ?? (() => {}))}
           onSelectionChange={onWeatherSelectionChange ?? (() => {})}
         />
+        {hideLiveLookups ? null : (
         <HistoricalAerialsPreview
           preview={historicalAerialsPreview ?? null}
           loading={!!historicalAerialsLoading}
@@ -327,6 +320,7 @@ export function ClaimForm({
           onIncludeChange={onHistoricalAerialIncludeChange ?? (() => {})}
           onCommentChange={onHistoricalAerialCommentChange ?? (() => {})}
         />
+        )}
       </fieldset>
 
       <label style={{ fontSize: 13 }}>
@@ -350,43 +344,6 @@ export function ClaimForm({
           </p>
         ) : null}
       </label>
-
-      <div
-        style={{
-          marginTop: 4,
-          padding: '16px 14px',
-          borderTop: '2px solid var(--app-border)',
-          borderRadius: 8,
-          background: 'var(--app-bg-subtle, rgba(0, 0, 0, 0.02))',
-        }}
-      >
-        <h3 style={{ margin: '0 0 6px', fontSize: 14, color: 'var(--app-primary)' }}>Report sections</h3>
-        <p style={{ margin: '0 0 12px', fontSize: 13, color: 'var(--app-text-muted)', lineHeight: 1.5 }}>
-          The sections below are your report draft. Generate them from the steps above, then edit anything you like.
-          Generating or regenerating will not overwrite text you have edited.
-        </p>
-        {onGenerate ? (
-          <button
-            type="button"
-            onClick={onGenerate}
-            disabled={generating || !canGenerate}
-            title={generateTitle}
-            style={{
-              padding: '8px 16px',
-              borderRadius: 6,
-              border: 'none',
-              background: 'var(--app-primary)',
-              color: 'var(--app-on-primary)',
-              cursor: generating || !canGenerate ? 'not-allowed' : 'pointer',
-              opacity: generating || !canGenerate ? 0.6 : 1,
-              fontSize: 13,
-              fontWeight: 600,
-            }}
-          >
-            {generating ? 'Generating…' : 'Generate draft'}
-          </button>
-        ) : null}
-      </div>
     </div>
   )
 }

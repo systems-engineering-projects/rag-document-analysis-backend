@@ -1,12 +1,14 @@
 /** Types aligned with Verbiage FastAPI (app/models.py) and SSE source payloads */
 
 export interface Source {
+  doc_id?: string
   filename: string
   source_url?: string
   source_type?: string
   source?: string
   page?: number
   section?: string
+  report_type?: string | null
 }
 
 export interface Message {
@@ -16,7 +18,19 @@ export interface Message {
   chunks_used?: number
 }
 
-/** One self-contained lookup: a query and the passages it returned. Not a chat turn. */
+/** A reply on one lookup: more or different passages of the same question. */
+export interface FollowUpTurn {
+  id: string
+  prompt: string
+  answer: string
+  sources: Source[]
+  chunksUsed: number
+  streaming: boolean
+  retrievalDebug?: RetrievalDebug | null
+  corpus?: 'live' | 'demo' | null
+}
+
+/** One lookup: a query, the passages it returned, and any replies for more. */
 export interface LookupResult {
   id: string
   query: string
@@ -25,6 +39,8 @@ export interface LookupResult {
   chunksUsed: number
   streaming: boolean
   retrievalDebug?: RetrievalDebug | null
+  corpus?: 'live' | 'demo' | null
+  followUps?: FollowUpTurn[]
 }
 
 /** Present when Ask ran soft-refuse → rewrite-once corrective retrieval. */
@@ -51,6 +67,7 @@ export interface RetrievedChunk {
   document_title: string | null
   source: string | null
   source_url?: string | null
+  report_type?: string | null
 }
 
 export interface AskResponseJson {
@@ -72,6 +89,7 @@ export interface DocumentSummary {
   source_modified_at?: number | null
   num_chunks: number
   snippet?: string | null
+  report_type?: string | null
 }
 
 export interface DocumentsListResponse {
@@ -166,6 +184,7 @@ export interface ReportWriterSource {
   snippet?: string
   document_title?: string | null
   source_url?: string | null
+  report_type?: string | null
 }
 
 export interface SectionContent {
@@ -187,6 +206,38 @@ export interface HistoricalAerialItem {
   include?: boolean
   preview?: string
   image_url?: string | null
+}
+
+export interface DocumentPhotoLayout {
+  image_id: string
+  include: boolean
+  caption: string
+  sort_order: number
+  specimen_id?: string | null
+  photo_type?: string
+}
+
+export interface DocumentSpecimen {
+  id: string
+  label: string
+  testing_type_id: string
+  result: string
+  notes: string
+  include: boolean
+  photo_ids?: string[]
+  inaccessible?: boolean
+}
+
+export interface DocumentLayout {
+  include_page_numbers?: boolean
+  include_address_footer?: boolean
+  include_engineering_letter?: boolean
+  include_weather?: boolean
+  starting_page_number?: number
+  section_order?: string[]
+  hidden_sections?: string[]
+  specimens?: DocumentSpecimen[]
+  photos?: DocumentPhotoLayout[]
 }
 
 export interface ClaimPropertyMetadata {
@@ -227,6 +278,18 @@ export interface ClaimPropertyMetadata {
   property_map_satellite_path?: string
   property_map_roadmap_path?: string
   property_map_fetched_at?: string
+  property_appraiser_fetch_key?: string
+  property_appraiser_resolved_address?: string
+  property_appraiser_county?: string
+  property_appraiser_fetched_at?: string
+  property_appraiser_path?: string
+  property_appraiser_source_url?: string
+  property_appraiser_parcel_id?: string
+  property_appraiser_owner?: string
+  property_appraiser_site_address?: string
+  property_appraiser_use_code?: string
+  property_appraiser_acreage?: string
+  property_appraiser_legal?: string
   historical_aerials_fetch_key?: string
   historical_aerials_fetched_at?: string
   historical_aerials_comment?: string
@@ -238,7 +301,8 @@ export interface ClaimPropertyMetadata {
   drive_photo_folder_id?: string
   drive_photo_folder_label?: string
   drive_photo_folders?: DrivePhotoFolderRef[]
-  [key: string]: string | DrivePhotoFolderRef[] | HistoricalAerialItem[] | undefined
+  document_layout?: DocumentLayout
+  [key: string]: string | DrivePhotoFolderRef[] | HistoricalAerialItem[] | DocumentLayout | undefined
 }
 
 /** Alias used by claim forms and Drive folder helpers. */
@@ -292,6 +356,25 @@ export interface PropertyMapResponse {
   property_map_roadmap_path?: string | null
   satellite_preview: string
   roadmap_preview: string
+  attribution: string[]
+}
+
+export interface PropertyAppraiserResponse {
+  resolved_address: string
+  latitude: number | null
+  longitude: number | null
+  county: string
+  fetch_key: string
+  image_url?: string | null
+  property_appraiser_path?: string | null
+  preview: string
+  source_url: string
+  parcel_id: string
+  owner: string
+  site_address: string
+  use_code: string
+  acreage: string
+  legal: string
   attribution: string[]
 }
 

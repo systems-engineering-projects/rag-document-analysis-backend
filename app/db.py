@@ -17,7 +17,7 @@ from psycopg2.extras import Json
 from psycopg2 import extensions
 from pgvector.psycopg2 import register_vector
 
-from app.config import DATABASE_CONNECTION_KWARGS, DATABASE_URL
+from app.config import DATABASE_URL, database_connection_kwargs_for
 
 if TYPE_CHECKING:
     from psycopg2.extensions import connection as PgConnection
@@ -62,15 +62,17 @@ def get_valid_conn(pool: Any) -> "PgConnection":
     return conn  # unreachable
 
 
-def create_db_pool():
-    """Postgres pool (1–10 connections). Matches app.main pool settings."""
-    if DATABASE_CONNECTION_KWARGS:
-        conn_kwargs = dict(DATABASE_CONNECTION_KWARGS)
+def create_db_pool(database_url: str | None = None, connection_kwargs: dict | None = None):
+    """Postgres pool (1–10 connections). Pass a URL for the demo corpus pool."""
+    url = DATABASE_URL if database_url is None else database_url
+    parsed = connection_kwargs if connection_kwargs is not None else database_connection_kwargs_for(url)
+    if parsed:
+        conn_kwargs = dict(parsed)
         if "pooler.supabase.com" in conn_kwargs.get("host", "") and conn_kwargs.get("port") == 6543:
             conn_kwargs["connection_factory"] = NoPrepareConnection
         return psycopg2_pool.ThreadedConnectionPool(1, 10, **conn_kwargs)
-    kwargs: dict[str, Any] = {"minconn": 1, "maxconn": 10, "dsn": DATABASE_URL}
-    if "pooler.supabase.com" in DATABASE_URL and ":6543" in DATABASE_URL:
+    kwargs: dict[str, Any] = {"minconn": 1, "maxconn": 10, "dsn": url}
+    if url and "pooler.supabase.com" in url and ":6543" in url:
         kwargs["connection_factory"] = NoPrepareConnection
     return psycopg2_pool.ThreadedConnectionPool(**kwargs)
 
@@ -236,9 +238,26 @@ def create_db(conn: PgConnection) -> None:
                 ) THEN
                     ALTER TABLE documents ADD COLUMN longitude DOUBLE PRECISION;
                 END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'report_type'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN report_type TEXT;
+                END IF;
+                IF NOT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'documents'
+                      AND column_name = 'report_type_source'
+                ) THEN
+                    ALTER TABLE documents ADD COLUMN report_type_source TEXT;
+                END IF;
             END $$;
         """)
         cur.execute("CREATE INDEX IF NOT EXISTS idx_documents_storm_id ON documents(storm_id);")
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_report_type ON documents(report_type);"
+        )
         cur.execute("""
             CREATE INDEX IF NOT EXISTS idx_documents_storm_geo
             ON documents(storm_id, latitude, longitude)
@@ -599,6 +618,24 @@ def get_document_geo_storm_fields(
         cur.close()
 
 
+def get_document_addresses(
+    conn: PgConnection, doc_ids: list[str]
+) -> dict[str, str | None]:
+    """Return doc_id -> stored property address. Omits ids that are not in the table."""
+    if not doc_ids:
+        return {}
+    unique = list(dict.fromkeys(doc_ids))
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT doc_id, address FROM documents WHERE doc_id = ANY(%s)",
+            (unique,),
+        )
+        return {row[0]: row[1] for row in cur.fetchall()}
+    finally:
+        cur.close()
+
+
 def update_document_geo_storm_metadata(
     conn: PgConnection,
     doc_id: str,
@@ -627,6 +664,57 @@ def update_document_geo_storm_metadata(
         )
     finally:
         cur.close()
+
+
+def get_document_report_type_fields(
+    conn: PgConnection, doc_id: str
+) -> tuple[str | None, str | None]:
+    """Return (report_type, report_type_source) for a document."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "SELECT report_type, report_type_source FROM documents WHERE doc_id = %s",
+            (doc_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None, None
+        return row[0], row[1]
+    finally:
+        cur.close()
+
+
+def update_document_report_type(
+    conn: PgConnection,
+    doc_id: str,
+    report_type: str | None,
+    report_type_source: str | None,
+) -> None:
+    """Persist report_type. Caller commits. source is 'auto' or 'manual'."""
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE documents
+            SET report_type = %s, report_type_source = %s
+            WHERE doc_id = %s
+            """,
+            (report_type, report_type_source, doc_id),
+        )
+    finally:
+        cur.close()
+
+
+def _report_type_condition(
+    report_type: str | None,
+    untyped_only: bool,
+) -> tuple[str | None, list[Any]]:
+    """SQL predicate for a document report-type filter. Empty when unscoped."""
+    if untyped_only:
+        return "d.report_type IS NULL", []
+    if report_type:
+        return "d.report_type = %s", [report_type]
+    return None, []
 
 
 def retrieve_nearby_storm_docs(
@@ -815,12 +903,14 @@ def retrieve_top_k_pg(
     top_k: int,
     doc_id: str | None = None,
     embedding_model: str | None = None,
-) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None]]:
-    """Postgres similarity search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label). Uses <=> (cosine distance)."""
+    report_type: str | None = None,
+    untyped_only: bool = False,
+) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None, str | None]]:
+    """Postgres similarity search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label, report_type). Uses <=> (cosine distance)."""
     _ensure_pgvector(conn)
     sql = """
         SELECT c.chunk_id, c.doc_id, 1 - (e.embedding <=> %s::vector) AS score, c.content,
-               d.title, d.source, d.source_url, c.section_label
+               d.title, d.source, d.source_url, c.section_label, d.report_type
         FROM embeddings e
         JOIN chunks c ON e.chunk_id = c.chunk_id
         JOIN documents d ON d.doc_id = c.doc_id
@@ -833,6 +923,10 @@ def retrieve_top_k_pg(
     if doc_id is not None:
         conditions.append("c.doc_id = %s")
         params.append(doc_id)
+    type_sql, type_params = _report_type_condition(report_type, untyped_only)
+    if type_sql:
+        conditions.append(type_sql)
+        params.extend(type_params)
     if conditions:
         sql += " WHERE " + " AND ".join(conditions)
     sql += " ORDER BY e.embedding <=> %s::vector LIMIT %s"
@@ -849,12 +943,14 @@ def retrieve_top_k_lexical_pg(
     query_text: str,
     top_k: int,
     doc_id: str | None = None,
-) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None]]:
-    """Postgres full-text (lexical) search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label). Uses ts_rank over content_tsv."""
+    report_type: str | None = None,
+    untyped_only: bool = False,
+) -> list[tuple[str, str, float, str, str | None, str | None, str | None, str | None, str | None]]:
+    """Postgres full-text (lexical) search over the shared document library. Returns (chunk_id, doc_id, score, content, title, source, source_url, section_label, report_type). Uses ts_rank over content_tsv."""
     sql = """
         SELECT c.chunk_id, c.doc_id,
                ts_rank(c.content_tsv, websearch_to_tsquery('english', %s)) AS score,
-               c.content, d.title, d.source, d.source_url, c.section_label
+               c.content, d.title, d.source, d.source_url, c.section_label, d.report_type
         FROM chunks c
         JOIN documents d ON d.doc_id = c.doc_id
         WHERE c.content_tsv @@ websearch_to_tsquery('english', %s)
@@ -863,6 +959,10 @@ def retrieve_top_k_lexical_pg(
     if doc_id is not None:
         sql += " AND c.doc_id = %s"
         params.append(doc_id)
+    type_sql, type_params = _report_type_condition(report_type, untyped_only)
+    if type_sql:
+        sql += " AND " + type_sql
+        params.extend(type_params)
     sql += " ORDER BY score DESC LIMIT %s"
     params.append(top_k)
     cur = conn.cursor()
@@ -920,11 +1020,13 @@ def list_documents(
         str | None,
         str | None,
         dict | None,
+        str | None,
     ]
 ]:
     """
     Returns list of (doc_id, title, source, created_at, num_chunks, snippet,
-    source_modified_at, source_url, source_filename, embedding_model, chunking_config).
+    source_modified_at, source_url, source_filename, embedding_model, chunking_config,
+    report_type).
     Ordered by created_at desc (shared library — all documents).
     """
     sql = """
@@ -939,7 +1041,8 @@ def list_documents(
             d.source_url,
             d.source_filename,
             d.embedding_model,
-            d.chunking_config
+            d.chunking_config,
+            d.report_type
         FROM documents d
         ORDER BY d.created_at DESC
     """
@@ -960,6 +1063,7 @@ def list_documents(
             source_filename,
             embedding_model,
             chunking_config,
+            report_type,
         ) in rows:
             snippet = None
             if first_content:
@@ -983,9 +1087,33 @@ def list_documents(
                     source_filename,
                     embedding_model,
                     config_dict,
+                    report_type,
                 )
             )
         return result
+    finally:
+        cur.close()
+
+
+def get_document_file_fields(
+    conn: PgConnection, doc_ids: list[str]
+) -> dict[str, tuple[str | None, str | None, str | None, str | None]]:
+    """
+    For each doc_id, return (title, source, source_url, source_filename).
+    Omits doc_ids that are not in the table.
+    """
+    if not doc_ids:
+        return {}
+    unique: list[str] = list(dict.fromkeys(doc_ids))
+    placeholders = ",".join(["%s"] * len(unique))
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            f"SELECT doc_id, title, source, source_url, source_filename "
+            f"FROM documents WHERE doc_id IN ({placeholders})",
+            unique,
+        )
+        return {r[0]: (r[1], r[2], r[3], r[4]) for r in cur.fetchall()}
     finally:
         cur.close()
 
@@ -1008,6 +1136,18 @@ def get_document_source_fields(
             unique,
         )
         return {r[0]: (r[1], r[2], r[3]) for r in cur.fetchall()}
+    finally:
+        cur.close()
+
+
+def list_document_property_fields(
+    conn: PgConnection,
+) -> list[tuple[str, str | None, str | None]]:
+    """(doc_id, address, title) for every document, for the named-property lock."""
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT doc_id, address, title FROM documents")
+        return [(r[0], r[1], r[2]) for r in cur.fetchall()]
     finally:
         cur.close()
 

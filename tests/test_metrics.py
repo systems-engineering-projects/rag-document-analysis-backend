@@ -7,6 +7,7 @@ from prometheus_client import REGISTRY, generate_latest
 from app.monitoring.middleware import PrometheusMiddleware
 from app.monitoring.metrics import (
     record_hybrid_scores,
+    record_lexical_rescue,
     record_lexical_scores,
     record_retrieval_scores,
     record_upstream_fallback,
@@ -64,6 +65,13 @@ def test_record_lexical_scores_empty_increments_empty_counter():
     record_lexical_scores(ep, [])
     assert _sample("rag_retrieval_empty_total", endpoint=ep) == before + 1
     assert _sample("rag_retrieval_top_lexical_score_count", endpoint=ep) == 0.0
+
+
+def test_record_lexical_rescue_increments_counter():
+    ep = "rescue"
+    before = _sample("rag_lexical_rescue_total", endpoint=ep)
+    record_lexical_rescue(ep)
+    assert _sample("rag_lexical_rescue_total", endpoint=ep) == before + 1
 
 
 def test_record_hybrid_scores_populates_all_three_scales():

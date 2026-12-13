@@ -53,6 +53,7 @@ def test_rag_phase_span_exports_phases(monkeypatch, memory_exporter):
                 auto_routed=True,
                 chunk_count=3,
                 top_cosine=0.72,
+                lexical_rescued=True,
             )
         with rag_phase_span("llm", endpoint="sync"):
             pass
@@ -69,6 +70,7 @@ def test_rag_phase_span_exports_phases(monkeypatch, memory_exporter):
     assert attrs["rag.auto_routed"] is True
     assert attrs["rag.chunk_count"] == 3
     assert attrs["rag.top_cosine"] == 0.72
+    assert attrs["rag.lexical_rescued"] is True
 
 
 def test_rag_phase_span_records_exception(monkeypatch, memory_exporter):

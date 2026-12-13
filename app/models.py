@@ -96,6 +96,41 @@ class AskRequest(BaseModel):
         default=None,
         description="Anchor property and storm for nearby_storm queries",
     )
+    report_type: Literal["engineering", "roof", "window_test"] | None = Field(
+        default=None,
+        description=(
+            "When set, restrict retrieval to documents of this report type. "
+            "Omitted searches the whole library."
+        ),
+    )
+    follow_up: str | None = Field(
+        default=None,
+        max_length=500,
+        description=(
+            "Reply on a previous answer asking for more or different passages. "
+            "Retrieval stays on `question` unless this adds a new topic."
+        ),
+    )
+    exclude_doc_ids: list[str] = Field(
+        default_factory=list,
+        max_length=40,
+        description="Doc ids already shown; matching properties are left out of this answer.",
+    )
+
+    @model_validator(mode="after")
+    def clean_follow_up(self) -> "AskRequest":
+        follow = (self.follow_up or "").strip() or None
+        ids: list[str] = []
+        seen: set[str] = set()
+        for raw in self.exclude_doc_ids:
+            doc_id = (raw or "").strip()
+            if not doc_id or doc_id in seen:
+                continue
+            seen.add(doc_id)
+            ids.append(doc_id)
+        self.follow_up = follow
+        self.exclude_doc_ids = ids
+        return self
 
 class RetrievedChunk(BaseModel):
     chunk_id: str = Field(..., description="chunk_id")
@@ -109,6 +144,10 @@ class RetrievedChunk(BaseModel):
         description="Resolved URL to open the full report (stored or derived for Google Drive)",
     )
     section_label: str | None = Field(default=None, description="Detected report section heading")
+    report_type: str | None = Field(
+        default=None,
+        description="Report type of the source document (engineering, roof, window_test)",
+    )
     distance_mi: float | None = Field(
         default=None,
         description="Distance in miles when returned by structured nearby-storm lookup",
@@ -122,6 +161,81 @@ class RetrievalDebug(BaseModel):
     rewritten_query: str = Field(..., description="Query used for the corrective retrieve")
 
 
+class AskRunGate(BaseModel):
+    blocked: bool = False
+    top_cosine: float | None = None
+    threshold: float | None = None
+    rescued: bool = False
+
+
+class AskRunModels(BaseModel):
+    embed: str | None = None
+    llm: str | None = None
+    provider: str | None = None
+
+
+class AskRunPromptMeta(BaseModel):
+    sha256: str
+    chars: int
+
+
+class AskRunChunkRef(BaseModel):
+    chunk_id: str
+    doc_id: str
+    score: float
+    title: str | None = None
+    source: str | None = None
+    snippet: str | None = Field(
+        default=None,
+        description="Present only in verbose ask-run logs, not on default API summaries",
+    )
+
+
+class AskRunRewrite(BaseModel):
+    retried: bool = True
+    rewritten_query: str | None = None
+
+
+class AskRunLatency(BaseModel):
+    embed: float | None = None
+    retrieve: float | None = None
+    rerank: float | None = None
+    llm: float | None = None
+    total: float | None = None
+
+
+class AskRunSummary(BaseModel):
+    """One-run story for diagnosis: correlate with Tempo via trace_id."""
+
+    ask_run_id: str
+    trace_id: str | None = None
+    endpoint: str | None = None
+    route: str | None = None
+    decision: Literal[
+        "answer",
+        "hard_refuse",
+        "soft_refuse",
+        "nearby_storm",
+        "error",
+    ]
+    retrieval_mode: str | None = None
+    auto_routed: bool | None = None
+    gate: AskRunGate | None = None
+    models: AskRunModels | None = None
+    prompt: AskRunPromptMeta | None = None
+    chunks: list[AskRunChunkRef] = Field(default_factory=list)
+    rewrite: AskRunRewrite | None = None
+    latency_ms: AskRunLatency | None = None
+    answer_chars: int | None = None
+    refused_hard: bool = False
+    soft_refuse: bool = False
+    normalized_query_len: int | None = None
+    question_preview: str | None = None
+    user_id_hash: str | None = None
+    error_type: str | None = None
+    error_message: str | None = None
+
+
 class AskResponse(BaseModel):
     answer: str = Field(...,description="Answer from system")
     top_chunks: list[RetrievedChunk] = Field(..., description="top _ chunks")
@@ -129,6 +243,10 @@ class AskResponse(BaseModel):
     retrieval_debug: RetrievalDebug | None = Field(
         default=None,
         description="Present when soft-refuse triggered one rewrite-and-retrieve retry",
+    )
+    ask_run: AskRunSummary | None = Field(
+        default=None,
+        description="Structured per-request summary for diagnosis (also logged as event=ask_run)",
     )
 
 
@@ -150,6 +268,17 @@ class DocumentSummary(BaseModel):
     )
     num_chunks: int = Field(..., description="Number of chunks")
     snippet: str | None = Field(default=None, description="First ~250 chars of first chunk")
+    report_type: str | None = Field(
+        default=None,
+        description="Classified report type (engineering, roof, window_test), if known",
+    )
+
+
+class DocumentReportTypeUpdate(BaseModel):
+    report_type: Literal["engineering", "roof", "window_test"] | None = Field(
+        default=None,
+        description="Set the document report type. Null clears it and pins the document as untyped.",
+    )
 
 
 class ReindexRequest(BaseModel):
@@ -232,6 +361,10 @@ class SimilarTitleMatch(BaseModel):
 
 class SimilarTitlesResponse(BaseModel):
     matches: list[SimilarTitleMatch] = Field(default_factory=list)
+
+
+class DocumentZipRequest(BaseModel):
+    doc_ids: list[str] = Field(..., min_length=1, description="Document ids to include in the zip")
 
 
 class SignupRequest(BaseModel):

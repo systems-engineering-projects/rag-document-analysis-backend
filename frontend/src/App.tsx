@@ -30,7 +30,8 @@ function AppInner() {
 
   const demoMode = !!publicConfig?.demo_mode
   const demoAnonymous = !!publicConfig?.demo_anonymous
-  const canUseApp = !!session || demoAnonymous
+  const isGuest = !session && (demoAnonymous || demoMode)
+  const canUseApp = !!session || demoAnonymous || demoMode
   const enabledTabs = publicConfig?.enabled_tabs
   const demoGateMessage =
     publicConfig?.demo_gate_message ??
@@ -49,9 +50,10 @@ function AppInner() {
   }, [])
 
   const tabEnabled = (tabId: string) => {
-    if (!demoMode) return true
-    if (!enabledTabs) return tabId === 'chat' || tabId === 'preferences'
-    return enabledTabs.includes(tabId)
+    if (session) return true
+    if (enabledTabs) return enabledTabs.includes(tabId)
+    if (demoMode) return tabId === 'chat' || tabId === 'preferences'
+    return true
   }
 
   const renderTab = (tabId: string, featureLabel: string, content: React.ReactNode) => {
@@ -105,7 +107,7 @@ function AppInner() {
   }
 
   return (
-    <div style={{ maxWidth: 920, margin: '0 auto', padding: '20px 24px', fontFamily: 'system-ui, sans-serif' }}>
+    <div style={{ width: '100%', maxWidth: 920, margin: '0 auto', padding: '20px 24px', fontFamily: 'system-ui, sans-serif' }}>
       <header
         style={{
           display: 'flex',
@@ -119,17 +121,19 @@ function AppInner() {
         <div>
           <h1 style={{ fontSize: 22, fontWeight: 700, color: 'var(--app-primary)', margin: '0 0 6px 0' }}>TrueAI</h1>
           <p style={{ margin: 0, color: 'var(--app-text-muted)', fontSize: 13 }}>
-            {demoMode
-              ? demoAnonymous
-                ? 'Live demo on sample inspection reports'
-                : 'Demo on sample inspection reports'
-              : 'RAG on the shared report library'}
+            {session
+              ? 'RAG on the shared report library'
+              : demoMode
+                ? demoAnonymous
+                  ? 'Live demo on sample inspection reports'
+                  : 'Demo on sample inspection reports'
+                : 'RAG on the shared report library'}
           </p>
         </div>
-        {session && <LoginPanel />}
+        <LoginPanel />
       </header>
 
-      {demoMode && (
+      {isGuest && (
         <p
           style={{
             margin: '0 0 12px',

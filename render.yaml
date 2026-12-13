@@ -1,25 +1,35 @@
 # Render Blueprint (https://render.com/docs/blueprint-spec)
 #
 # Web services:
-#   rag-document-analysis-backend — prod (API + ingest worker + Report Writer)
-#   verbiage-demo — public Ask-only demo (see docs/demo-deploy.md)
+#   true-ai-service — live (API + ingest worker + Report Writer), Free tier
+#   true-ai-demo — public Ask-only demo (see docs/demo-deploy.md), Free tier
+# Older suspended services (rag-document-analysis-backend, verbiage-demo, trueai)
+# are left in place until cleaned up.
 #
 # Optional separate worker (extra ~$7/mo): see docs/render-worker-setup.md
 #
-# Sub-2GB instances: RERANK_ENABLED=0 avoids ~100MB CrossEncoder + warm-up 503s.
+# Free tier (512MB, spins down after 15 idle minutes): reranker off.
+# RERANK_ENABLED=0 + SKIP_RERANK=1 skips the
+# MiniLM/torch image bake (Render maps env vars to Docker ARG). Turn both back on
+# and use a 2GB plan before enabling the reranker again.
+# Demo stays SKIP_RERANK=1 / RERANK_ENABLED=0.
+# Dual tenant: DATABASE_URL=TrueDB, DEMO_DATABASE_URL=verbiage-demo. Do not set DEMO_MODE.
 # INGEST_WORKER_ENABLED=1 processes photo vision on this service (no second worker).
-# Liveness probe: /health (instant). Use /health/ready manually or in deep monitoring (Postgres).
+# Health: /health/ready (Postgres). Reranker warm-up only when RERANK_ENABLED=1.
 #
 # Secrets use sync: false — managed in the Render dashboard.
 services:
   - type: web
-    name: rag-document-analysis-backend
+    name: true-ai-service
     runtime: docker
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /health
+    healthCheckPath: /health/ready
+    plan: free
     envVars:
       - key: RERANK_ENABLED
         value: "0"
+      - key: SKIP_RERANK
+        value: "1"
       - key: INGEST_WORKER_ENABLED
         value: "1"
       - key: REPORT_EXPORT_MAX_PHOTOS
@@ -32,7 +42,15 @@ services:
         value: "1"
       - key: DATABASE_URL
         sync: false
+      - key: DEMO_DATABASE_URL
+        sync: false
+      - key: PROD_SUPABASE_PROJECT_REF
+        sync: false
+      - key: DEMO_ANONYMOUS
+        value: "1"
       - key: OPENAI_API_KEY
+        sync: false
+      - key: XAI_API_KEY
         sync: false
       - key: SUPABASE_URL
         sync: false
@@ -60,11 +78,11 @@ services:
         sync: false
 
   - type: web
-    name: verbiage-demo
+    name: true-ai-demo
     runtime: docker
     dockerfilePath: ./Dockerfile
     healthCheckPath: /health
-    plan: starter
+    plan: free
     envVars:
       - key: DEMO_MODE
         value: "1"
@@ -80,6 +98,8 @@ services:
         value: "5"
       - key: RERANK_ENABLED
         value: "0"
+      - key: SKIP_RERANK
+        value: "1"
       - key: INGEST_WORKER_ENABLED
         value: "0"
       - key: LLM_TOKEN_LIMIT
@@ -93,6 +113,8 @@ services:
       - key: DATABASE_URL
         sync: false
       - key: OPENAI_API_KEY
+        sync: false
+      - key: XAI_API_KEY
         sync: false
       - key: SUPABASE_URL
         sync: false

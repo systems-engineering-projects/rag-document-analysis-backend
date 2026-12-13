@@ -9,7 +9,9 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Upl
 from fastapi.responses import Response, StreamingResponse
 from psycopg2.pool import PoolError
 
-from app.auth import get_current_user
+from app.auth import get_report_writer_user
+from app.demo import DEMO_GUEST_USER_ID, acquire_demo_report_quota, demo_forbidden
+from app.demo_sample import DEMO_SAMPLE_CLAIM_ID
 from app.config import GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID, GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL
 from app.db import cancel_ingest_batch, get_ingest_batch, get_ingest_batch_errors, get_valid_conn
 from app.drive_client import (
@@ -23,6 +25,7 @@ from app.geocode.nominatim import search_addresses
 from app.ingest_jobs import IngestBatchStatusResponse
 from app.report_writer.deps import ReportWriterDeps, reset_report_writer_deps, set_report_writer_deps
 from app.report_writer.export import draft_to_docx_bytes, draft_to_pdf_bytes
+from app.report_writer.job_package_import import JobPackageError, import_full_job_package
 from app.report_writer.constants import REPORT_TYPES, get_report_type, report_type_def, section_keys_for_type
 from app.report_writer.models import (
     ClaimCreateRequest,
@@ -44,6 +47,7 @@ from app.report_writer.models import (
     HistoricalAerialItemModel,
     HistoricalAerialsResponse,
     PropertyMapResponse,
+    PropertyAppraiserResponse,
     RegenerateSectionRequest,
     ReportTypeModel,
     ReportTypeSectionModel,
@@ -88,6 +92,11 @@ from app.report_writer.property_maps import (
     _MAP_ATTRIBUTION,
     fetch_property_maps,
     property_map_metadata_from_result,
+)
+from app.report_writer.property_appraiser import (
+    _ATTRIBUTION as _APPRAISER_ATTRIBUTION,
+    fetch_property_appraiser,
+    property_appraiser_metadata_from_result,
 )
 from app.report_writer.validation import normalize_report_type_metadata, validate_report_type_metadata
 from app.report_writer.sse import stream_graph_events
@@ -135,8 +144,34 @@ def _claim_response(claim: dict, sections: dict | None = None) -> ClaimResponse:
     )
 
 
+def _db_pool(request: Request):
+    """Prod pool unless this request is a demo guest (dual-tenant)."""
+    tenant = getattr(request.state, "db_tenant", "prod")
+    if tenant == "demo":
+        demo_pool = getattr(request.app.state, "demo_db_pool", None)
+        if demo_pool is not None:
+            return demo_pool
+    return request.app.state.db_pool
+
+
+def _reject_guest(user_id: str) -> None:
+    if user_id == DEMO_GUEST_USER_ID:
+        demo_forbidden()
+
+
+def _guest_sample_only(user_id: str, claim_id: str) -> None:
+    if user_id == DEMO_GUEST_USER_ID and claim_id != DEMO_SAMPLE_CLAIM_ID:
+        raise HTTPException(status_code=404, detail="Claim not found")
+
+
+async def _guest_generate(request: Request, user_id: str, claim_id: str) -> None:
+    _guest_sample_only(user_id, claim_id)
+    if user_id == DEMO_GUEST_USER_ID:
+        await acquire_demo_report_quota(request, user_id)
+
+
 async def _with_conn(request: Request, fn):
-    pool = request.app.state.db_pool
+    pool = _db_pool(request)
     try:
         conn = get_valid_conn(pool)
     except PoolError as e:
@@ -183,8 +218,9 @@ def _batch_status_response(batch: dict, errors: list[str]) -> IngestBatchStatusR
 @router.get("/drive/match-folder", response_model=DriveFolderMatchResponse)
 async def match_photo_folder(
     address: str = Query(..., min_length=3),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     jobs_root = resolve_drive_folder_id(GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID)
     if not jobs_root:
         raise HTTPException(
@@ -209,8 +245,9 @@ async def match_photo_folder(
 async def suggest_address(
     q: str = Query(..., min_length=3),
     limit: int = Query(default=5, ge=1, le=10),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     results = await search_addresses(q.strip(), limit=limit)
     return AddressSuggestResponse(
         suggestions=[
@@ -232,8 +269,9 @@ async def suggest_address(
 async def get_claim_weather(
     address: str = Query(..., min_length=3),
     date: str = Query(..., min_length=4, description="Storm date (ISO or display format)"),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     try:
         storm_date = parse_storm_date(date)
     except ValueError as e:
@@ -293,8 +331,9 @@ async def get_property_map(
     request: Request,
     address: str = Query(..., min_length=3),
     claim_id: str | None = Query(default=None),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     previous_meta: dict | None = None
     if claim_id:
 
@@ -352,8 +391,9 @@ async def get_property_map_image(
     request: Request,
     claim_id: str,
     variant: str = Query(..., pattern="^(satellite|roadmap)$"),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     def _load(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -393,14 +433,128 @@ async def get_property_map_image(
     return Response(content=data, media_type="image/jpeg")
 
 
+def _property_appraiser_url(claim_id: str, path: str | None) -> str | None:
+    if claim_id and path:
+        return f"/report-writer/claims/{claim_id}/property-appraiser/image"
+    return None
+
+
+@router.get("/property-appraiser", response_model=PropertyAppraiserResponse)
+async def get_property_appraiser(
+    request: Request,
+    address: str = Query(..., min_length=3),
+    claim_id: str | None = Query(default=None),
+    force: bool = Query(default=False),
+    user_id: str = Depends(get_report_writer_user),
+):
+    _reject_guest(user_id)
+    previous_meta: dict | None = None
+    if claim_id:
+
+        def _load(conn):
+            claim = get_claim(conn, claim_id, user_id)
+            if not claim:
+                return None
+            return claim.get("property_metadata") or {}
+
+        previous_meta = await _with_conn(request, _load)
+        if previous_meta is None:
+            raise HTTPException(status_code=404, detail="Claim not found")
+
+    result = await fetch_property_appraiser(
+        address.strip(),
+        user_id=user_id if claim_id else None,
+        claim_id=claim_id,
+        previous_meta=previous_meta,
+        force=force,
+    )
+
+    if claim_id:
+        meta_patch = property_appraiser_metadata_from_result(result)
+        merged = {**(previous_meta or {}), **meta_patch}
+
+        def _save(conn):
+            updated = update_claim(conn, claim_id, user_id, property_metadata=merged)
+            if not updated:
+                raise HTTPException(status_code=404, detail="Claim not found")
+            return updated
+
+        await _with_conn(request, _save)
+
+    fields = result.fields
+    return PropertyAppraiserResponse(
+        resolved_address=result.resolved_address,
+        latitude=result.latitude,
+        longitude=result.longitude,
+        county=result.county,
+        fetch_key=result.fetch_key,
+        image_url=_property_appraiser_url(claim_id or "", result.path),
+        property_appraiser_path=result.path,
+        preview=result.preview,
+        source_url=result.source_url,
+        parcel_id=fields.parcel_id,
+        owner=fields.owner,
+        site_address=fields.site_address,
+        use_code=fields.use_code,
+        acreage=fields.acreage,
+        legal=fields.legal,
+        attribution=[result.attribution or _APPRAISER_ATTRIBUTION],
+    )
+
+
+@router.get("/claims/{claim_id}/property-appraiser/image")
+async def get_property_appraiser_image(
+    request: Request,
+    claim_id: str,
+    user_id: str = Depends(get_report_writer_user),
+):
+    _reject_guest(user_id)
+    def _load(conn):
+        claim = get_claim(conn, claim_id, user_id)
+        if not claim:
+            return None
+        meta = claim.get("property_metadata") or {}
+        path = (meta.get("property_appraiser_path") or "").strip()
+        if not path:
+            return None
+        return path
+
+    path = await _with_conn(request, _load)
+    if not path:
+        raise HTTPException(status_code=404, detail="Property appraiser image not found")
+
+    try:
+        data = read_claim_image_bytes(path)
+    except OSError as e:
+
+        def _clear_stale_path(conn):
+            claim = get_claim(conn, claim_id, user_id)
+            if not claim:
+                return
+            meta = dict(claim.get("property_metadata") or {})
+            if "property_appraiser_path" not in meta:
+                return
+            meta.pop("property_appraiser_path", None)
+            update_claim(conn, claim_id, user_id, property_metadata=meta)
+
+        try:
+            await _with_conn(request, _clear_stale_path)
+        except HTTPException:
+            pass
+        raise HTTPException(status_code=404, detail="Property appraiser image not found") from e
+
+    return Response(content=data, media_type="image/jpeg")
+
+
 @router.get("/historical-aerials", response_model=HistoricalAerialsResponse)
 async def get_historical_aerials(
     request: Request,
     address: str = Query(..., min_length=3),
     date: str = Query(..., min_length=4, description="Storm / DOL date (ISO or display format)"),
     claim_id: str | None = Query(default=None),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     previous_meta: dict | None = None
     if claim_id:
 
@@ -478,8 +632,9 @@ async def get_historical_aerial_image(
     request: Request,
     claim_id: str,
     year: int = Query(..., ge=1990, le=2100),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     def _load(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -530,8 +685,9 @@ async def get_historical_aerial_image(
 async def get_photo_analysis_counts(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _counts(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -549,8 +705,9 @@ async def sync_photos_from_drive(
     request: Request,
     claim_id: str,
     body: PhotoSyncRequest | None = None,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     def _folders_for_claim(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -575,7 +732,8 @@ async def sync_photos_from_drive(
             detail="No photo folder linked. Set drive_photo_folders on the claim or pass folder_id.",
         )
 
-    conn = get_valid_conn(request.app.state.db_pool)
+    pool = _db_pool(request)
+    conn = get_valid_conn(pool)
     try:
         try:
             result = await sync_claim_photos_from_drive(
@@ -587,7 +745,7 @@ async def sync_photos_from_drive(
         except ValueError as e:
             raise HTTPException(status_code=502, detail=str(e)) from e
     finally:
-        request.app.state.db_pool.putconn(conn)
+        pool.putconn(conn)
 
     return PhotoSyncResponse(**result)
 
@@ -596,9 +754,10 @@ async def sync_photos_from_drive(
 async def retry_stuck_photos(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
     """Reset orphaned running/failed image rows and re-enqueue vision jobs."""
+    _reject_guest(user_id)
 
     def _retry(conn):
         reset = reset_stuck_claim_photos(conn, claim_id, user_id, max_age_minutes=None)
@@ -625,8 +784,9 @@ async def get_photo_batch_status(
     request: Request,
     claim_id: str,
     batch_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     def _get(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -654,8 +814,9 @@ async def cancel_photo_batch(
     request: Request,
     claim_id: str,
     batch_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     def _cancel(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -684,8 +845,9 @@ async def cancel_photo_batch(
 async def post_claim(
     request: Request,
     body: ClaimCreateRequest,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     validate_report_type_metadata(body.property_metadata)
     metadata = normalize_report_type_metadata(body.property_metadata)
 
@@ -702,13 +864,47 @@ async def post_claim(
     return _claim_response(claim)
 
 
+@router.post("/claims/import-job-package", response_model=ClaimResponse)
+async def import_job_package(
+    request: Request,
+    file: UploadFile = File(...),
+    user_id: str = Depends(get_report_writer_user),
+):
+    _reject_guest(user_id)
+    data = await file.read()
+    if not data:
+        raise HTTPException(status_code=400, detail="Empty file")
+
+    def _import(conn):
+        return import_full_job_package(
+            conn,
+            user_id=user_id,
+            zip_bytes=data,
+            filename=file.filename or "",
+        )
+
+    try:
+        claim = await _with_conn(request, _import)
+    except JobPackageError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    def _sections(conn):
+        return get_claim_sections(conn, claim["claim_id"])
+
+    sections = await _with_conn(request, _sections)
+    return _claim_response(claim, sections)
+
+
 @router.get("/claims", response_model=ClaimsListResponse)
 async def get_claims(
     request: Request,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
     def _list(conn):
-        return list_claims(conn, user_id)
+        claims = list_claims(conn, user_id)
+        if user_id == DEMO_GUEST_USER_ID:
+            return [c for c in claims if c["claim_id"] == DEMO_SAMPLE_CLAIM_ID]
+        return claims
 
     claims = await _with_conn(request, _list)
     return ClaimsListResponse(claims=[_claim_response(c) for c in claims])
@@ -718,8 +914,9 @@ async def get_claims(
 async def get_claim_detail(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _get(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -739,8 +936,9 @@ async def patch_claim(
     request: Request,
     claim_id: str,
     body: ClaimUpdateRequest,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     if body.property_metadata is not None:
         validate_report_type_metadata(body.property_metadata)
 
@@ -792,8 +990,9 @@ async def patch_claim(
 async def remove_claim(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     def _delete(conn):
         return delete_claim(conn, claim_id, user_id)
 
@@ -809,8 +1008,9 @@ async def patch_section(
     claim_id: str,
     section_key: str,
     body: SectionUpdateRequest,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _edit(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -842,8 +1042,9 @@ async def generate_draft(
     request: Request,
     claim_id: str,
     body: GenerateRequest | None = None,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    await _guest_generate(request, user_id, claim_id)
     graph = request.app.state.report_writer_graph
     if graph is None:
         raise HTTPException(status_code=503, detail="Report Writer graph not initialized")
@@ -891,7 +1092,7 @@ async def generate_draft(
     }
     config = {"configurable": {"thread_id": claim_id}}
 
-    deps = ReportWriterDeps(db_pool=request.app.state.db_pool, reranker=request.app.state.reranker)
+    deps = ReportWriterDeps(db_pool=_db_pool(request), reranker=request.app.state.reranker)
 
     async def event_iter():
         token = set_report_writer_deps(deps)
@@ -926,8 +1127,9 @@ async def cancel_generation(
     request: Request,
     claim_id: str,
     body: CancelGenerationRequest,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _cancel(conn):
         return cancel_generation_run_if_running(
             conn,
@@ -946,8 +1148,9 @@ async def regenerate_section(
     claim_id: str,
     section_key: str,
     body: RegenerateSectionRequest | None = None,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    await _guest_generate(request, user_id, claim_id)
     regen_graph = getattr(request.app.state, "report_writer_regen_graph", None)
     if regen_graph is None:
         raise HTTPException(status_code=503, detail="Regenerate graph not initialized")
@@ -994,7 +1197,7 @@ async def regenerate_section(
         "errors": [],
     }
     config = {"configurable": {"thread_id": f"{claim_id}:regen:{run_id}"}}
-    deps = ReportWriterDeps(db_pool=request.app.state.db_pool, reranker=request.app.state.reranker)
+    deps = ReportWriterDeps(db_pool=_db_pool(request), reranker=request.app.state.reranker)
 
     async def event_iter():
         token = set_report_writer_deps(deps)
@@ -1025,8 +1228,9 @@ async def resume_generation(
     request: Request,
     claim_id: str,
     body: ResumeRequest,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     graph = request.app.state.report_writer_graph
     if graph is None:
         raise HTTPException(status_code=503, detail="Report Writer graph not initialized")
@@ -1042,7 +1246,7 @@ async def resume_generation(
     if body.action == "cancel":
         return {"status": "cancelled"}
 
-    deps = ReportWriterDeps(db_pool=request.app.state.db_pool, reranker=request.app.state.reranker)
+    deps = ReportWriterDeps(db_pool=_db_pool(request), reranker=request.app.state.reranker)
     run_id = str(uuid.uuid4())
 
     async def event_iter():
@@ -1070,8 +1274,9 @@ async def resume_generation(
 async def get_runs(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _list(conn):
         return list_generation_runs(conn, claim_id, user_id)
 
@@ -1086,8 +1291,9 @@ async def get_run_detail(
     request: Request,
     claim_id: str,
     run_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _get(conn):
         return get_generation_run(conn, claim_id, run_id, user_id)
 
@@ -1121,8 +1327,9 @@ async def upload_image(
     request: Request,
     claim_id: str,
     file: UploadFile = File(...),
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _reject_guest(user_id)
     data = await file.read()
     filename = file.filename or "photo.jpg"
     content_type = file.content_type or "application/octet-stream"
@@ -1163,8 +1370,9 @@ async def upload_image(
 async def get_images(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _list(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -1181,8 +1389,10 @@ async def get_images(
 async def export_docx(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
+    mode: str = Query("pages"),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _load(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -1197,9 +1407,12 @@ async def export_docx(
     claim, sections, images = result
     export_title = report_type_def(get_report_type(claim["property_metadata"])).export_title
     title = claim["title"] or export_title
+    pages_tuned = mode != "full"
 
     def _render_docx() -> bytes:
-        return draft_to_docx_bytes(sections, title=title, claim=claim, images=images)
+        return draft_to_docx_bytes(
+            sections, title=title, claim=claim, images=images, pages_tuned=pages_tuned
+        )
 
     data = await asyncio.to_thread(_render_docx)
     filename = (title or "report").replace(" ", "_")[:80] + ".docx"
@@ -1214,8 +1427,10 @@ async def export_docx(
 async def export_pdf(
     request: Request,
     claim_id: str,
-    user_id: str = Depends(get_current_user),
+    user_id: str = Depends(get_report_writer_user),
+    mode: str = Query("full"),
 ):
+    _guest_sample_only(user_id, claim_id)
     def _load(conn):
         claim = get_claim(conn, claim_id, user_id)
         if not claim:
@@ -1230,14 +1445,18 @@ async def export_pdf(
     claim, sections, images = result
     export_title = report_type_def(get_report_type(claim["property_metadata"])).export_title
     title = claim["title"] or export_title
+    skip_cover = mode == "chapter"
 
     def _render_pdf() -> bytes:
-        return draft_to_pdf_bytes(sections, title=title, claim=claim, images=images)
+        return draft_to_pdf_bytes(
+            sections, title=title, claim=claim, images=images, skip_cover=skip_cover
+        )
 
     data = await asyncio.to_thread(_render_pdf)
     filename = (title or "report").replace(" ", "_")[:80] + ".pdf"
+    disposition = "attachment" if skip_cover else "inline"
     return Response(
         content=data,
         media_type="application/pdf",
-        headers={"Content-Disposition": f'inline; filename="{filename}"'},
+        headers={"Content-Disposition": f'{disposition}; filename="{filename}"'},
     )

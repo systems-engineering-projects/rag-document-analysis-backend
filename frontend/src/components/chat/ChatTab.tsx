@@ -5,6 +5,7 @@ import { useAuth } from '../../context/AuthContext'
 import { ResultCard } from './ResultCard'
 import { CollectedPanel } from './CollectedPanel'
 import { ChatInput } from './ChatInput'
+import { REPORT_TYPE_OPTIONS } from '../../lib/reportType'
 
 const RETRIEVAL_DEBUG_STORAGE_KEY = 'verbiage-show-retrieval-debug'
 
@@ -20,11 +21,19 @@ function loadShowRetrievalDebug(): boolean {
 }
 
 export function ChatTab() {
-  const { publicConfig } = useAuth()
-  const demoMode = !!publicConfig?.demo_mode
-  const { results, searching, search, removeResult, clearResults } = useReportSearch()
-  const { passages, savePassage, removePassage, clearPassages } = useCollectedPassages()
+  const { publicConfig, session } = useAuth()
+  const guestDemo = !session && (!!publicConfig?.demo_mode || !!publicConfig?.demo_anonymous)
   const [showRetrievalDebug, setShowRetrievalDebug] = useState(loadShowRetrievalDebug)
+  const [reportType, setReportType] = useState('')
+  const { results, searching, search, followUp, removeResult, clearResults } = useReportSearch(
+    6,
+    'auto',
+    session?.user?.id ?? null,
+    reportType || null,
+  )
+  const { passages, savePassage, removePassage, clearPassages } = useCollectedPassages(
+    session?.user?.id ?? null,
+  )
 
   useEffect(() => {
     if (typeof window === 'undefined') return
@@ -41,11 +50,43 @@ export function ChatTab() {
           onSubmit={search}
           disabled={searching}
           placeholder={
-            demoMode
+            guestDemo
               ? 'Try: what causes shingle damage after hail? (Enter to search)'
               : undefined
           }
         />
+        <label
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            gap: 8,
+            fontSize: 12,
+            color: 'var(--app-text-subtle)',
+            marginBottom: 4,
+          }}
+        >
+          Report type
+          <select
+            value={reportType}
+            onChange={e => setReportType(e.target.value)}
+            aria-label="Report type"
+            style={{
+              border: '1px solid var(--app-border)',
+              borderRadius: 4,
+              padding: '2px 6px',
+              fontSize: 12,
+              color: 'var(--app-text)',
+              background: 'var(--app-surface)',
+            }}
+          >
+            <option value="">All types</option>
+            {REPORT_TYPE_OPTIONS.map(option => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
         <label
           style={{
             display: 'flex',
@@ -68,10 +109,11 @@ export function ChatTab() {
 
         {results.length === 0 ? (
           <div style={{ color: 'var(--app-text-subtle)', textAlign: 'center', marginTop: 40, fontSize: 14 }}>
-            <p>Search past engineering reports for a damage type.</p>
+            <p>Search past reports for a damage type.</p>
             <p style={{ fontSize: 12 }}>
-              Each search is independent and grounded in retrieved passages. Save the text you
-              want to reuse to your collection on the right.
+              Each search is independent and grounded in retrieved passages. Reply on a
+              result to ask for more or different passages of that topic. Save the text
+              you want to reuse to your collection on the right.
             </p>
           </div>
         ) : (
@@ -83,7 +125,10 @@ export function ChatTab() {
                   result={r}
                   onSave={savePassage}
                   onRemove={removeResult}
+                  onFollowUp={followUp}
+                  followUpDisabled={searching}
                   showRetrievalDebug={showRetrievalDebug}
+                  canDownloadSources={!!session}
                 />
               ))}
             </div>

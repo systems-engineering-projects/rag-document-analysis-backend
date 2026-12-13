@@ -7,14 +7,22 @@ import pytest
 import app.main as main
 from app.config import RAG_MIN_RELEVANCE_SCORE
 from app.models import AskRequest, RetrievedChunk
-from app.retrieval import FusedHit, _rrf_fuse, lexical_query_text, normalize_retrieval_query, resolve_auto_mode
+from app.retrieval import (
+    FusedHit,
+    _rrf_fuse,
+    apply_hybrid_relevance_gate,
+    lexical_query_text,
+    normalize_retrieval_query,
+    resolve_auto_mode,
+    retrieval_text_for_follow_up,
+)
 
 _BELOW_GATE = RAG_MIN_RELEVANCE_SCORE - 0.1
 _ABOVE_GATE = RAG_MIN_RELEVANCE_SCORE + 0.1
 
 
 def _rc(chunk_id: str, score: float) -> RetrievedChunk:
-    return RetrievedChunk(chunk_id=chunk_id, doc_id="d", score=score, content_snippet="c")
+    return RetrievedChunk(chunk_id=chunk_id, doc_id=chunk_id, score=score, content_snippet="c")
 
 
 # --- Tier 1: _rrf_fuse (pure, deterministic) -------------------------------
@@ -87,7 +95,7 @@ def test_retrieve_for_ask_vector_mode(monkeypatch):
     req = AskRequest(question="q", retrieval_mode="vector")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert [c.chunk_id for c in out] == ["v"]
+    assert [c.chunk_id for c in out.chunks] == ["v"]
     assert calls == {"vector": True, "rec_cosine": True}
 
 
@@ -101,7 +109,7 @@ def test_retrieve_for_ask_lexical_mode(monkeypatch):
     req = AskRequest(question="q", retrieval_mode="lexical")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert [c.chunk_id for c in out] == ["l"]
+    assert [c.chunk_id for c in out.chunks] == ["l"]
     assert calls == {"lexical": True, "rec_lexical": True}  # cosine metric untouched
 
 
@@ -122,7 +130,7 @@ def test_retrieve_for_ask_hybrid_mode(monkeypatch):
     req = AskRequest(question="q", retrieval_mode="hybrid")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert [c.chunk_id for c in out] == ["h", "x"]  # returns the fused chunks in order
+    assert [c.chunk_id for c in out.chunks] == ["h", "x"]  # returns the fused chunks in order
     assert "hybrid" in calls
     # None components dropped before recording; rrf list keeps every hit
     assert calls["rec_hybrid"] == ([0.8], [0.05, 0.04], [0.03, 0.02])
@@ -161,7 +169,7 @@ def test_retrieve_for_ask_auto_mode_routes_to_hybrid(monkeypatch):
     req = AskRequest(question="what hail damage was found in Wyoming", retrieval_mode="auto")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert [c.chunk_id for c in out] == ["h"]
+    assert [c.chunk_id for c in out.chunks] == ["h"]
     assert "hybrid" in calls and "lexical" not in calls
 
 
@@ -174,7 +182,7 @@ def test_retrieve_for_ask_auto_mode_routes_short_query_to_lexical(monkeypatch):
     req = AskRequest(question="torn shingles", retrieval_mode="auto")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert [c.chunk_id for c in out] == ["l"]
+    assert [c.chunk_id for c in out.chunks] == ["l"]
     assert "lexical" in calls and "hybrid" not in calls
 
 
@@ -242,6 +250,12 @@ def test_resolve_auto_mode_cases(question, expected):
         ("would you tell me about soffit damage", "soffit damage"),
         ("please provide quotes about hail damage from the reports", "hail damage"),
         ("hail damage in our documents", "hail damage"),
+        # suffix / mid shorthand (demo-style)
+        ("hail damage quote please", "hail damage"),
+        ("hail damage quotes", "hail damage"),
+        ("quotes about hail damage please", "hail damage"),
+        ("quote about hail damage", "hail damage"),
+        ("hail damage please", "hail damage"),
         # no wrapper / gold-style -> returned unchanged
         ("torn shingles", "torn shingles"),
         ("what's the hail damage in wyoming", "what's the hail damage in wyoming"),
@@ -260,9 +274,18 @@ def test_normalize_idempotent_on_topic_phrase():
     assert normalize_retrieval_query(normalize_retrieval_query("signs of shingle damage")) == "shingle damage"
 
 
-def test_fluffy_hail_ask_normalizes_to_lexical_auto_mode():
+@pytest.mark.parametrize(
+    "fluffy",
+    [
+        "will you please provide information on hail damage from our reports",
+        "hail damage quote please",
+        "hail damage quotes",
+        "quotes about hail damage please",
+        "quote about hail damage",
+    ],
+)
+def test_fluffy_hail_ask_normalizes_to_lexical_auto_mode(fluffy):
     """Polite wrappers must collapse to the same short topic path as 'hail damage'."""
-    fluffy = "will you please provide information on hail damage from our reports"
     topic = normalize_retrieval_query(fluffy)
     assert topic == "hail damage"
     assert resolve_auto_mode(topic) == "lexical"
@@ -275,8 +298,9 @@ def test_fluffy_hail_ask_normalizes_to_lexical_auto_mode():
 def test_retrieve_for_ask_lexical_searches_extracted_phrase(monkeypatch):
     captured: dict[str, object] = {}
 
-    def fake_lexical(conn, query_text, top_k, doc_id=None):
+    def fake_lexical(conn, query_text, top_k, doc_id=None, report_type=None, untyped_only=False):
         captured["text"] = query_text
+        captured["report_type"] = report_type
         return [_rc("l", 0.05)]
 
     monkeypatch.setattr(main, "retrieve_top_k_lexical", fake_lexical)
@@ -286,7 +310,7 @@ def test_retrieve_for_ask_lexical_searches_extracted_phrase(monkeypatch):
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
     assert captured["text"] == "creased shingles"  # verbose wrapper stripped
-    assert [c.chunk_id for c in out] == ["l"]
+    assert [c.chunk_id for c in out.chunks] == ["l"]
 
 
 def test_retrieve_for_ask_hybrid_uses_normalized_lexical_text(monkeypatch):
@@ -306,7 +330,7 @@ def test_retrieve_for_ask_hybrid_uses_normalized_lexical_text(monkeypatch):
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
     assert captured["text"] == "hail damage"
-    assert [c.chunk_id for c in out] == ["h"]
+    assert [c.chunk_id for c in out.chunks] == ["h"]
 
 
 def test_retrieve_for_ask_auto_lexical_zero_hits_falls_back_to_hybrid(monkeypatch):
@@ -321,7 +345,7 @@ def test_retrieve_for_ask_auto_lexical_zero_hits_falls_back_to_hybrid(monkeypatc
     req = AskRequest(question="torn shingles", retrieval_mode="auto")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert [c.chunk_id for c in out] == ["h"]  # hybrid result
+    assert [c.chunk_id for c in out.chunks] == ["h"]  # hybrid result
     assert "hybrid" in calls
     assert "rec_lexical" not in calls  # lexical metric not recorded on fallback
 
@@ -335,7 +359,7 @@ def test_retrieve_for_ask_explicit_lexical_zero_hits_does_not_fall_back(monkeypa
     req = AskRequest(question="nonexistent term", retrieval_mode="lexical")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert out == []  # explicit lexical choice honored, even when empty
+    assert out.chunks == []  # explicit lexical choice honored, even when empty
     assert "hybrid" not in calls
     assert "rec_lexical" in calls
 
@@ -357,21 +381,81 @@ def test_retrieve_for_ask_vector_below_gate_returns_empty(monkeypatch):
     req = AskRequest(question="off-corpus question", retrieval_mode="vector")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert out == []  # weak cosine -> dropped so the prompt builder refuses
+    assert out.chunks == []  # weak cosine -> dropped so the prompt builder refuses
+    assert out.gate_blocked is True
+    assert out.rescued is False
+    assert out.top_cosine is not None and out.top_cosine < RAG_MIN_RELEVANCE_SCORE
 
 
-def test_retrieve_for_ask_hybrid_all_cosine_below_gate_returns_empty(monkeypatch):
+def test_hybrid_gate_keeps_lexical_hits_when_cosine_is_weak():
     fused = [
-        FusedHit(chunk=_rc("h", 0.03), rrf_score=0.03, cosine_score=_BELOW_GATE, lexical_score=0.05),
-        FusedHit(chunk=_rc("x", 0.02), rrf_score=0.02, cosine_score=None, lexical_score=0.04),
+        FusedHit(chunk=_rc("both", 0.03), rrf_score=0.03, cosine_score=_BELOW_GATE, lexical_score=0.05),
+        FusedHit(chunk=_rc("lex", 0.02), rrf_score=0.02, cosine_score=None, lexical_score=0.04),
+        FusedHit(chunk=_rc("vec", 0.01), rrf_score=0.01, cosine_score=_BELOW_GATE, lexical_score=None),
+    ]
+    decision = apply_hybrid_relevance_gate(fused)
+    assert [c.chunk_id for c in decision.chunks] == ["both", "lex"]
+    assert decision.blocked is False
+    assert decision.rescued is True
+    assert decision.top_cosine == _BELOW_GATE
+
+
+def test_hybrid_gate_blocks_when_no_lexical_hit():
+    fused = [
+        FusedHit(chunk=_rc("vec", 0.01), rrf_score=0.01, cosine_score=_BELOW_GATE, lexical_score=None),
+    ]
+    decision = apply_hybrid_relevance_gate(fused)
+    assert decision.chunks == []
+    assert decision.blocked is True
+    assert decision.rescued is False
+
+
+def test_hybrid_gate_keeps_full_list_when_cosine_clears():
+    fused = [
+        FusedHit(chunk=_rc("both", 0.03), rrf_score=0.03, cosine_score=_ABOVE_GATE, lexical_score=0.05),
+        FusedHit(chunk=_rc("vec", 0.01), rrf_score=0.01, cosine_score=_BELOW_GATE, lexical_score=None),
+    ]
+    decision = apply_hybrid_relevance_gate(fused)
+    assert [c.chunk_id for c in decision.chunks] == ["both", "vec"]
+    assert decision.rescued is False
+    assert decision.blocked is False
+
+
+def test_retrieve_for_ask_hybrid_rescues_lexical_hits_below_gate(monkeypatch):
+    fused = [
+        FusedHit(chunk=_rc("both", 0.03), rrf_score=0.03, cosine_score=_BELOW_GATE, lexical_score=0.05),
+        FusedHit(chunk=_rc("lex", 0.02), rrf_score=0.02, cosine_score=None, lexical_score=0.04),
+        FusedHit(chunk=_rc("vec", 0.01), rrf_score=0.01, cosine_score=_BELOW_GATE, lexical_score=None),
+    ]
+    rescues: list[str] = []
+    monkeypatch.setattr(main, "retrieve_top_k_hybrid", lambda *a, **k: fused)
+    monkeypatch.setattr(main, "record_hybrid_scores", lambda *a, **k: None)
+    monkeypatch.setattr(main, "record_lexical_rescue", lambda endpoint: rescues.append(endpoint))
+
+    req = AskRequest(question="which report mentions the tile brand", retrieval_mode="hybrid")
+    out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
+
+    assert [c.chunk_id for c in out.chunks] == ["both", "lex"]
+    assert out.gate_blocked is False
+    assert out.rescued is True
+    assert out.top_cosine == _BELOW_GATE
+    assert rescues == ["sync"]
+
+
+def test_retrieve_for_ask_hybrid_blocks_when_lexical_absent(monkeypatch):
+    fused = [
+        FusedHit(chunk=_rc("vec", 0.01), rrf_score=0.01, cosine_score=_BELOW_GATE, lexical_score=None),
     ]
     monkeypatch.setattr(main, "retrieve_top_k_hybrid", lambda *a, **k: fused)
     monkeypatch.setattr(main, "record_hybrid_scores", lambda *a, **k: None)
+    monkeypatch.setattr(main, "record_lexical_rescue", lambda *a, **k: (_ for _ in ()).throw(AssertionError("rescued")))
 
     req = AskRequest(question="off-corpus question", retrieval_mode="hybrid")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert out == []  # best cosine is below the gate -> refuse
+    assert out.chunks == []
+    assert out.gate_blocked is True
+    assert out.rescued is False
 
 
 def test_retrieve_for_ask_lexical_never_gated_despite_low_score(monkeypatch):
@@ -383,4 +467,29 @@ def test_retrieve_for_ask_lexical_never_gated_despite_low_score(monkeypatch):
     req = AskRequest(question="torn shingles", retrieval_mode="lexical")
     out = asyncio.run(main._retrieve_for_ask(None, req, [0.0], "model", "sync", None))
 
-    assert [c.chunk_id for c in out] == ["l"]
+    assert [c.chunk_id for c in out.chunks] == ["l"]
+
+
+def test_follow_up_more_embeds_the_original_question():
+    original = "hail damage on architectural shingles"
+    for reply in ("more like these", "Different properties", "other reports"):
+        embedded = normalize_retrieval_query(retrieval_text_for_follow_up(original, reply))
+        assert embedded == normalize_retrieval_query(original)
+
+
+def test_follow_up_with_a_new_topic_includes_that_topic():
+    embedded = normalize_retrieval_query(
+        retrieval_text_for_follow_up("hail damage", "only metal panel roofs")
+    )
+    assert "hail damage" in embedded
+    assert "metal panel roofs" in embedded
+
+
+def test_ask_request_strips_follow_up_and_duplicate_doc_ids():
+    req = AskRequest(
+        question="hail damage",
+        follow_up="  more like these  ",
+        exclude_doc_ids=[" doc-a ", "doc-a", ""],
+    )
+    assert req.follow_up == "more like these"
+    assert req.exclude_doc_ids == ["doc-a"]

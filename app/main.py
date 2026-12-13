@@ -17,6 +17,7 @@ from logging.handlers import RotatingFileHandler
 import httpx
 from fastapi import Depends, FastAPI, File, Form, Request, UploadFile, HTTPException
 from fastapi.responses import JSONResponse, RedirectResponse, HTMLResponse, StreamingResponse, Response
+from starlette.concurrency import iterate_in_threadpool
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.cors import CORSMiddleware
 import psycopg2
@@ -30,7 +31,11 @@ from app.db import (
     create_db_pool,
     create_ingest_batch,
     delete_document as remove_document_from_db,
+    doc_exist,
     email_in_signup_allowlist,
+    get_document_addresses,
+    get_document_file_fields,
+    get_document_source_fields,
     get_document_full_text,
     get_document_index_by_doc_ids,
     get_ingest_batch,
@@ -40,14 +45,19 @@ from app.db import (
     is_connection_error,
     list_documents,
     list_doc_title_pairs,
+    list_document_property_fields,
+    update_document_report_type,
 )
 from app.models import (
     AskRequest,
     AskResponse,
+    AskRunSummary,
     RetrievalDebug,
     RetrievedChunk,
     ChunkingOptions,
+    DocumentReportTypeUpdate,
     DocumentSummary,
+    DocumentZipRequest,
     DocumentsListResponse,
     SimilarTitleMatch,
     SimilarTitlesResponse,
@@ -63,6 +73,7 @@ from app.models import (
     SignupResponse,
 )
 from app.corrective import is_soft_refuse, rewrite_query_for_retry
+from app.report_writer.constants import report_type_label
 from app.rate_limit import TokenBucket
 from app.indexing import index_document, reindex_document
 from app.embeddings import HttpEmbedder
@@ -71,20 +82,34 @@ from app.ingest_core import ingest_new_document
 from app.ingest_jobs import BatchCancelResponse, IngestBatchEnqueueResponse, IngestBatchStatusResponse
 from app.ingest_worker import ingest_worker_loop
 from app.retrieval import (
-    FusedHit,
+    apply_hybrid_relevance_gate,
     lexical_query_text,
     normalize_retrieval_query,
     resolve_auto_mode,
+    retrieval_text_for_follow_up,
     retrieve_top_k,
     retrieve_top_k_hybrid,
     retrieve_top_k_lexical,
 )
 from app.source_url import resolved_source_url
 from app.errors import LLMRateLimitedError, LLMServiceError, LLMTimeoutError, LLMUpstreamTimeoutError
+from app.document_download import (
+    MAX_ZIP_DOCS,
+    content_disposition,
+    describe_drive_source,
+    fetch_drive_source,
+    is_drive_backed_source,
+    iter_drive_source_chunks,
+    lookup_drive_file_sizes,
+    pack_sources_zip,
+    safe_download_filename,
+    zip_budget_error,
+)
 from app.drive_client import (
     list_docs_metadata_async,
     test_connection,
     DriveClientError,
+    DriveFileTooLargeError,
     compute_index_status,
     _drive_modified_to_unix,
     parse_drive_folder_id,
@@ -92,8 +117,15 @@ from app.drive_client import (
     build_drive_folder_context,
 )
 from app.pdf_extract import extract_text_from_pdf, sanitize_doc_id_from_filename
+from app.property_diversity import (
+    drop_excluded_properties,
+    keep_best_passage_per_property,
+    question_may_name_a_street,
+    sole_named_doc_id,
+)
 from app.auth import get_ask_user, get_current_user
 from app.demo import (
+    DEMO_GUEST_USER_ID,
     acquire_demo_ask_quota,
     check_demo_signup_allowed,
     demo_anonymous_enabled,
@@ -101,12 +133,16 @@ from app.demo import (
     demo_forbidden,
     demo_open_signup_enabled,
     is_demo_mode,
+    is_demo_only_service,
 )
 from app.health import build_deep_response, build_ready_response_async
 from app.config import (
+    ASK_RUN_BUFFER_ENABLED,
     DATABASE_URL,
+    DEMO_DATABASE_URL,
     DEMO_GATE_MESSAGE_TEMPLATE,
     report_writer_database_url,
+    dual_tenant_enabled,
     GOOGLE_CLIENT_ID,
     GOOGLE_CLIENT_SECRET,
     GOOGLE_DRIVE_DEFAULT_FOLDER_ID,
@@ -131,6 +167,7 @@ from app.similar_titles import find_similar_titles, select_newest_versions
 from app.monitoring.middleware import PrometheusMiddleware
 from app.monitoring.metrics import (
     record_hybrid_scores,
+    record_lexical_rescue,
     record_lexical_scores,
     record_no_context_response,
     record_rag_phase_seconds,
@@ -139,27 +176,58 @@ from app.monitoring.metrics import (
 )
 from app.monitoring.tracing import (
     init_tracing,
+    install_trace_context_filter,
     rag_phase_span,
     set_refused_attribute,
     set_retrieval_attributes,
     set_route_attribute,
     shutdown_tracing,
 )
+from app.monitoring.ask_run_buffer import get_ask_run_trace, list_ask_run_traces
+from app.monitoring.ask_run_log import (
+    AskRunBuilder,
+    RetrieveOutcome,
+    ask_debug_scope,
+    emit_ask_run,
+    finalize_ask_run,
+    request_wants_ask_debug,
+)
 from opentelemetry import trace
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
+_LOG_FMT = "%(asctime)s [%(levelname)s] %(name)s trace=%(trace_id)s span=%(span_id)s: %(message)s"
+
+
+class _SafeTraceFormatter(logging.Formatter):
+    """Ensure trace_id/span_id exist so format never KeyErrors when filter missed a record."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        if not hasattr(record, "trace_id"):
+            record.trace_id = ""
+        if not hasattr(record, "span_id"):
+            record.span_id = ""
+        return super().format(record)
+
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    format=_LOG_FMT,
 )
+# httpx INFO logs full URLs, including API keys in query strings.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+# Replace default formatters with trace-aware ones (basicConfig may have already attached handlers).
+for _h in logging.root.handlers:
+    _h.setFormatter(_SafeTraceFormatter(_LOG_FMT))
+install_trace_context_filter()
+
 logger = logging.getLogger(__name__)
 
-# Rotating file log for app (rate limits, errors). Path: verbiage/logs/verbiage.log
+# Rotating file log for app (rate limits, errors, ask_run JSON). Path: verbiage/logs/verbiage.log
 _LOG_DIR = Path(__file__).resolve().parent.parent / "logs"
 _LOG_DIR.mkdir(parents=True, exist_ok=True)
 _FILE_LOG = _LOG_DIR / "verbiage.log"
 _file_handler = RotatingFileHandler(_FILE_LOG, maxBytes=500_000, backupCount=3)
-_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+_file_handler.setFormatter(_SafeTraceFormatter(_LOG_FMT))
 logging.getLogger("app").addHandler(_file_handler)
 logger.info("App log file: %s", _FILE_LOG)
 
@@ -181,48 +249,75 @@ async def _warm_reranker(app):
         # worse than falling back to the lazy load on the request path.
         app.state.reranker_ready = True
 
-@asynccontextmanager
-async def lifespan(app):
-    if not DATABASE_URL:
-        raise ValueError("DATABASE_URL must be set for Postgres connection")
-    from app.demo_database import assert_demo_database_config, assert_demo_database_content
-
-    assert_demo_database_config()
-    # Retry pool creation: Supabase free-tier projects pause after inactivity and may drop the first connection.
+def _open_postgres_pool(url: str, *, check_demo_content: bool, check_live_content: bool = False):
+    """Create a pool, run DDL, optionally assert eval_fixture-only documents."""
     last_error = None
     for attempt in range(1, 4):
         try:
-            db_pool = create_db_pool()
+            db_pool = create_db_pool(url)
             conn = db_pool.getconn()
             try:
                 create_db(conn)
-                assert_demo_database_content(conn)
+                if check_demo_content:
+                    from app.demo_database import assert_demo_database_content
+
+                    assert_demo_database_content(conn)
+                if check_live_content:
+                    from app.demo_database import assert_live_database_content
+
+                    assert_live_database_content(conn)
             finally:
                 db_pool.putconn(conn)
-            break
+            return db_pool
         except psycopg2.OperationalError as e:
             last_error = e
             logger.warning("Database connection attempt %s/3 failed: %s", attempt, e)
             if attempt < 3:
-                await asyncio.sleep(2)
-    else:
-        raise RuntimeError(
-            "Could not connect to the database after 3 attempts. "
-            "If using Supabase: ensure the project is not paused (open the project in the dashboard), "
-            "DATABASE_URL uses the Postgres URI from Project Settings → Database, and the password is correct."
-        ) from last_error
+                time.sleep(2)
+    raise RuntimeError(
+        "Could not connect to the database after 3 attempts. "
+        "If using Supabase: ensure the project is not paused (open the project in the dashboard), "
+        "DATABASE_URL uses the Postgres URI from Project Settings → Database, and the password is correct."
+    ) from last_error
 
+
+@asynccontextmanager
+async def lifespan(app):
+    if not DATABASE_URL:
+        raise ValueError("DATABASE_URL must be set for Postgres connection")
+    from app.demo_database import assert_demo_database_config
+
+    assert_demo_database_config()
+    check_main_demo = is_demo_mode() and not dual_tenant_enabled()
+    db_pool = await asyncio.to_thread(
+        _open_postgres_pool,
+        DATABASE_URL,
+        check_demo_content=check_main_demo,
+        check_live_content=dual_tenant_enabled(),
+    )
     app.state.db_pool = db_pool
+    app.state.demo_db_pool = None
+    if dual_tenant_enabled():
+        if not DEMO_DATABASE_URL:
+            raise ValueError("DEMO_DATABASE_URL must be set for dual tenant")
+        app.state.demo_db_pool = await asyncio.to_thread(
+            _open_postgres_pool, DEMO_DATABASE_URL, check_demo_content=True
+        )
 
-    if is_demo_mode():
+    seed_pool = app.state.demo_db_pool if dual_tenant_enabled() else (db_pool if is_demo_mode() else None)
+    if seed_pool is not None:
         from app.demo_seed import maybe_seed_demo_corpus
 
         def _seed_demo() -> int | None:
-            conn = db_pool.getconn()
+            from app.demo_sample import ensure_demo_sample_claim
+
+            conn = seed_pool.getconn()
             try:
-                return maybe_seed_demo_corpus(conn)
+                seeded_docs = maybe_seed_demo_corpus(conn)
+                ensure_demo_sample_claim(conn)
+                return seeded_docs
             finally:
-                db_pool.putconn(conn)
+                seed_pool.putconn(conn)
 
         seeded = await asyncio.to_thread(_seed_demo)
         if seeded:
@@ -251,9 +346,9 @@ async def lifespan(app):
         logger.info("Reranker disabled")
 
     ingest_task = None
-    ingest_worker_enabled = INGEST_WORKER_ENABLED and not is_demo_mode()
-    if is_demo_mode() and INGEST_WORKER_ENABLED:
-        logger.warning("Demo mode: forcing INGEST_WORKER_ENABLED=0")
+    ingest_worker_enabled = INGEST_WORKER_ENABLED and not is_demo_only_service()
+    if is_demo_only_service() and INGEST_WORKER_ENABLED:
+        logger.warning("Demo-only service: forcing INGEST_WORKER_ENABLED=0")
     if ingest_worker_enabled:
         ingest_task = asyncio.create_task(ingest_worker_loop(db_pool))
         logger.info("Ingest worker started")
@@ -263,25 +358,22 @@ async def lifespan(app):
     report_writer_cm = None
     app.state.report_writer_graph = None
     app.state.report_writer_regen_graph = None
-    if not is_demo_mode():
-        try:
-            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-            from app.report_writer.graph import build_regenerate_section_graph, build_report_writer_graph
+    try:
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from app.report_writer.graph import build_regenerate_section_graph, build_report_writer_graph
 
-            rw_db_url = report_writer_database_url()
-            if rw_db_url != DATABASE_URL:
-                logger.info("Report Writer checkpointer using session-mode Postgres URL (6543 pooler is incompatible)")
-            report_writer_cm = AsyncPostgresSaver.from_conn_string(rw_db_url)
-            checkpointer = await report_writer_cm.__aenter__()
-            await checkpointer.setup()
-            app.state.report_writer_graph = build_report_writer_graph(checkpointer)
-            app.state.report_writer_regen_graph = build_regenerate_section_graph(checkpointer)
-            app.state.report_writer_checkpointer_cm = report_writer_cm
-            logger.info("Report Writer LangGraph compiled with Postgres checkpointer")
-        except Exception as e:
-            logger.warning("Report Writer graph init failed (report-writer routes unavailable): %s", e)
-    else:
-        logger.info("Report Writer disabled (demo mode)")
+        rw_db_url = report_writer_database_url()
+        if rw_db_url != DATABASE_URL:
+            logger.info("Report Writer checkpointer using session-mode Postgres URL (6543 pooler is incompatible)")
+        report_writer_cm = AsyncPostgresSaver.from_conn_string(rw_db_url)
+        checkpointer = await report_writer_cm.__aenter__()
+        await checkpointer.setup()
+        app.state.report_writer_graph = build_report_writer_graph(checkpointer)
+        app.state.report_writer_regen_graph = build_regenerate_section_graph(checkpointer)
+        app.state.report_writer_checkpointer_cm = report_writer_cm
+        logger.info("Report Writer LangGraph compiled with Postgres checkpointer")
+    except Exception as e:
+        logger.warning("Report Writer graph init failed (report-writer routes unavailable): %s", e)
 
     yield
 
@@ -307,6 +399,9 @@ async def lifespan(app):
         except asyncio.CancelledError:
             pass
     await aclose_async_client()
+    demo_pool = getattr(app.state, "demo_db_pool", None)
+    if demo_pool is not None:
+        demo_pool.closeall()
     db_pool.closeall()
     logger.info("Work has stopped")
 
@@ -334,9 +429,19 @@ init_tracing(app)
 
 
 def block_in_demo() -> None:
-    """FastAPI dependency: reject routes unavailable in demo deployments."""
-    if is_demo_mode():
+    """FastAPI dependency: reject routes unavailable on a demo-only service."""
+    if is_demo_only_service():
         demo_forbidden()
+
+
+def pool_for_request(request: Request):
+    """Prod pool unless this request is a demo guest (dual-tenant)."""
+    tenant = getattr(request.state, "db_tenant", "prod")
+    if tenant == "demo":
+        demo_pool = getattr(request.app.state, "demo_db_pool", None)
+        if demo_pool is not None:
+            return demo_pool
+    return request.app.state.db_pool
 
 
 async def with_db_conn_retry(request: Request, async_fn):
@@ -344,7 +449,7 @@ async def with_db_conn_retry(request: Request, async_fn):
     Get a validated DB connection, run async_fn(conn). On connection-closed errors,
     discard the connection, get a new one, and retry once. Always returns the connection to the pool.
     """
-    pool = request.app.state.db_pool
+    pool = pool_for_request(request)
     conn = get_valid_conn(pool)
     try:
         return await async_fn(conn)
@@ -369,7 +474,7 @@ def with_db_conn_retry_sync(request: Request, sync_fn):
     Same as with_db_conn_retry but for sync route handlers. Get validated conn, run sync_fn(conn);
     on connection-closed errors, retry once with a fresh connection.
     """
-    pool = request.app.state.db_pool
+    pool = pool_for_request(request)
     conn = get_valid_conn(pool)
     try:
         return sync_fn(conn)
@@ -449,7 +554,7 @@ def _invite_code_matches(provided: str | None, expected: str) -> bool:
 @app.get("/config")
 def get_config():
     """Public: Supabase URL and anon key for frontend auth. No secrets."""
-    if is_demo_mode():
+    if is_demo_mode() and not dual_tenant_enabled():
         return {
             "supabase_url": SUPABASE_URL or "",
             "supabase_anon_key": SUPABASE_ANON_KEY or "",
@@ -460,7 +565,7 @@ def get_config():
             "enabled_tabs": demo_enabled_tabs(),
             "demo_gate_message": DEMO_GATE_MESSAGE_TEMPLATE,
         }
-    return {
+    payload = {
         "supabase_url": SUPABASE_URL or "",
         "supabase_anon_key": SUPABASE_ANON_KEY or "",
         "signup_invite_enabled": bool(SIGNUP_INVITE_CODE),
@@ -469,8 +574,15 @@ def get_config():
         "google_drive_default_folder_label": GOOGLE_DRIVE_DEFAULT_FOLDER_LABEL or "",
         "google_drive_jobs_root_folder_id": parse_drive_folder_id(GOOGLE_DRIVE_JOBS_ROOT_FOLDER_ID) or "",
         "google_drive_jobs_root_folder_label": GOOGLE_DRIVE_JOBS_ROOT_FOLDER_LABEL or "",
+        # Dual-tenant is a live service that also allows guest Search. demo_mode
+        # stays false so a signed-in session is not treated as the sample corpus.
         "demo_mode": False,
+        "demo_anonymous": demo_anonymous_enabled() if dual_tenant_enabled() else False,
     }
+    if dual_tenant_enabled():
+        payload["enabled_tabs"] = demo_enabled_tabs()
+        payload["demo_gate_message"] = DEMO_GATE_MESSAGE_TEMPLATE
+    return payload
 
 
 @app.post("/auth/signup", response_model=SignupResponse)
@@ -944,7 +1056,24 @@ async def cancel_ingest_batch_route(
     return BatchCancelResponse(cancelled_jobs=cancelled_jobs)
 
 
-def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> str | None:
+def _ask_context_block(chunk: RetrievedChunk) -> str:
+    """One context block, including the source report type when the document has one."""
+    title = (chunk.document_title or "").strip() or chunk.doc_id
+    link = (chunk.source_url or "").strip()
+    link_line = f"Link: {link}\n" if link else ""
+    label = report_type_label(chunk.report_type)
+    type_line = f"Report type: {label}\n" if label else ""
+    return (
+        f"[doc_id={chunk.doc_id} title={title!r} chunk_id={chunk.chunk_id}]\n"
+        f"{type_line}{link_line}{chunk.content_snippet}\n"
+    )
+
+
+def _ask_prompt_from_chunks(
+    question: str,
+    top_chunks: list[RetrievedChunk],
+    follow_up: str | None = None,
+) -> str | None:
     """Build LLM user prompt from retrieved chunks. None when there are no chunks."""
     MAX_CONTEXT_CHARS = 8000
     if not top_chunks:
@@ -952,21 +1081,22 @@ def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> 
     context_parts = []
     total_len = 0
     for c in top_chunks:
-        title = (c.document_title or "").strip() or c.doc_id
-        link = (c.source_url or "").strip()
-        link_line = f"Link: {link}\n" if link else ""
-        block = (
-            f"[doc_id={c.doc_id} title={title!r} chunk_id={c.chunk_id}]\n"
-            f"{link_line}{c.content_snippet}\n"
-        )
+        block = _ask_context_block(c)
         if total_len + len(block) > MAX_CONTEXT_CHARS:
             break
         context_parts.append(block)
         total_len += len(block)
 
     context_str = "\n".join(context_parts) if context_parts else "(No relevant context found.)"
+    reply = (follow_up or "").strip()
+    reply_block = ""
+    if reply:
+        reply_block = (
+            "The user already saw other reports and is asking: " + reply + "\n"
+            "Quote only from the context below.\n\n"
+        )
     return (
-        "You help reuse text from past engineering reports. Using only the context below, "
+        "You help reuse text from past storm-damage reports. Using only the context below, "
         "quote any passages that are relevant to the question. "
         "Only cite a report when its text itself supports the asked topic; do not include "
         "reports that omit the topic and then claim they are associated, related, or "
@@ -976,7 +1106,8 @@ def _ask_prompt_from_chunks(question: str, top_chunks: list[RetrievedChunk]) -> 
         "collapse multiple properties into a single \"the subject property\" narrative. "
         "If none of the context is relevant, reply exactly: "
         '"No source documents contain that information."\n\n'
-        "Context:\n" + context_str + "\n\n"
+        + reply_block
+        + "Context:\n" + context_str + "\n\n"
         "Question: " + question
     )
 
@@ -1013,19 +1144,27 @@ async def _rerank_chunks(
 async def _nearby_storm_ask(
     conn,
     ask_request: AskRequest,
+    *,
+    ask_run: AskRunBuilder | None = None,
 ) -> AskResponse:
     """Structured same-storm distance lookup without LLM."""
+    t0 = time.perf_counter()
+    builder = ask_run or AskRunBuilder(endpoint="sync", route="nearby_storm")
+    builder.route = "nearby_storm"
+    builder.question = ask_request.question
     answer, top_chunks = await retrieve_nearby_storm_chunks(conn, ask_request)
     if answer is None:
         record_no_context_response("sync")
-        return AskResponse(
-            answer=(
-                "I don't have enough location or storm context to find nearby properties. "
-                "Provide claim_context with storm_id and an address or coordinates."
-            ),
-            top_chunks=[],
+        answer = (
+            "I don't have enough location or storm context to find nearby properties. "
+            "Provide claim_context with storm_id and an address or coordinates."
         )
-    return AskResponse(answer=answer, top_chunks=top_chunks)
+        top_chunks = []
+    builder.chunks = top_chunks
+    builder.answer = answer
+    builder.decision = "nearby_storm"
+    summary = finalize_ask_run(builder, t0=t0, now=time.perf_counter())
+    return AskResponse(answer=answer, top_chunks=top_chunks, ask_run=summary)
 
 
 async def _retrieve_for_ask(
@@ -1035,25 +1174,62 @@ async def _retrieve_for_ask(
     embedding_model: str | None,
     rag_endpoint: str,
     reranker,                      # <-- new: request.app.state.reranker
-) -> list[RetrievedChunk]:
+    candidate_k: int | None = None,
+) -> RetrieveOutcome:
     """Retrieve chunks per ask_request.retrieval_mode and record mode-appropriate metrics.
 
-    Shared by /ask and /ask/stream so the two paths can't drift. Returns the
-    RetrievedChunks used to build the prompt; for hybrid the .score is the RRF score
-    while the cosine/ts_rank components are reported to their own metrics.
+    Shared by /ask and /ask/stream so the two paths can't drift. Returns a
+    RetrieveOutcome (chunks + gate/mode metadata); for hybrid the chunk .score is the
+    RRF score while the cosine/ts_rank components are reported to their own metrics.
 
     Applies a shared cosine relevance gate (_relevance_gate_blocks): when the best
     cosine similarity is below RAG_MIN_RELEVANCE_SCORE the result is dropped to [], so
     the existing zero-chunk path in _ask_prompt_from_chunks turns it into a refusal.
-    Pure lexical lookups have no cosine and are never gated.
+    Hybrid is the exception: a weak cosine keeps chunks the lexical arm matched and
+    drops vector-only neighbors (rescued=true) instead of refusing. Pure lexical
+    lookups have no cosine and are never gated.
+
+    ``candidate_k`` overrides first-pass pool size. When the request has no
+    ``doc_id`` and the question names the street of exactly one indexed report,
+    the search locks to that document before the pool is sized. A client-supplied
+    ``doc_id`` is left as-is. Two streets, two reports at the same street, or a
+    match already in ``exclude_doc_ids`` stay unlocked. ``claim_context`` is not
+    consulted. When ``candidate_k`` is omitted, a search locked to one ``doc_id``
+    widens to ``max(top_k * 4, 20)`` only if a reranker is present; otherwise that
+    pool stays ``top_k`` and several passages from the one report are kept. An
+    unlocked search always reads ``max(top_k * 8, 40)`` so copies of the same
+    property can be dropped after ranking. Each ``exclude_doc_ids`` entry adds
+    one more candidate so a follow-up can still fill ``top_k`` after those
+    properties are removed. The reranker, when it is on, ranks
+    that wider pool; trimming to ``top_k`` first would keep the duplicates. Eval
+    passes an explicit pool width so recall@pool can be scored without loading the
+    cross-encoder. ``pool_chunks`` on the outcome is the pre-rerank / pre-slice list.
     """
+    rerank_ms: float | None = None
     with rag_phase_span("retrieve", endpoint=rag_endpoint) as retrieve_span:
         top_k = ask_request.top_k
-        pool_k = max(top_k * 4, 20) if reranker is not None else top_k
+        exclude_ids = list(ask_request.exclude_doc_ids)
+        if (
+            conn is not None
+            and not (ask_request.doc_id or "").strip()
+            and question_may_name_a_street(ask_request.question)
+        ):
+            rows = await asyncio.to_thread(list_document_property_fields, conn)
+            named = sole_named_doc_id(ask_request.question, rows)
+            if named and named not in exclude_ids:
+                ask_request.doc_id = named
+        doc_locked = bool((ask_request.doc_id or "").strip())
+        if candidate_k is not None:
+            pool_k = candidate_k
+        elif doc_locked:
+            pool_k = max(top_k * 4, 20) if reranker is not None else top_k
+        else:
+            pool_k = max(top_k * 8, 40) + len(exclude_ids)
         auto_routed = ask_request.retrieval_mode == "auto"
         resolved_mode = ask_request.retrieval_mode
         gate_blocked = False
         top_cosine: float | None = None
+        rescued = False
 
         def _note_cosine(cosine_scores: list[float]) -> None:
             nonlocal gate_blocked, top_cosine
@@ -1063,11 +1239,12 @@ async def _retrieve_for_ask(
                 gate_blocked = True
 
         def _hybrid() -> list[RetrievedChunk]:
-            nonlocal resolved_mode
+            nonlocal resolved_mode, gate_blocked, top_cosine, rescued
             resolved_mode = "hybrid"
             fused = retrieve_top_k_hybrid(
                 conn, query_vec, lexical_query_text(ask_request.question), pool_k,
                 ask_request.doc_id, embedding_model=embedding_model,
+                report_type=ask_request.report_type,
             )
             cosine_scores = [h.cosine_score for h in fused if h.cosine_score is not None]
             record_hybrid_scores(
@@ -1075,10 +1252,13 @@ async def _retrieve_for_ask(
                 [h.lexical_score for h in fused if h.lexical_score is not None],
                 [h.rrf_score for h in fused],
             )
-            _note_cosine(cosine_scores)
-            if gate_blocked:
-                return []
-            return [h.chunk for h in fused]
+            decision = apply_hybrid_relevance_gate(fused)
+            gate_blocked = decision.blocked
+            top_cosine = decision.top_cosine
+            rescued = decision.rescued
+            if decision.rescued:
+                record_lexical_rescue(rag_endpoint)
+            return decision.chunks
 
         def _run_retrieval() -> list[RetrievedChunk]:
             nonlocal resolved_mode, auto_routed
@@ -1092,6 +1272,7 @@ async def _retrieve_for_ask(
             if mode == "lexical":
                 candidates = retrieve_top_k_lexical(
                     conn, lexical_query_text(ask_request.question), pool_k, ask_request.doc_id,
+                    report_type=ask_request.report_type,
                 )
                 if not candidates and auto_routed:
                     return _hybrid()
@@ -1099,6 +1280,7 @@ async def _retrieve_for_ask(
                 return candidates
             candidates = retrieve_top_k(
                 conn, query_vec, pool_k, ask_request.doc_id, embedding_model=embedding_model,
+                report_type=ask_request.report_type,
             )
             record_retrieval_scores(rag_endpoint, [c.score for c in candidates])
             _note_cosine([c.score for c in candidates])
@@ -1114,17 +1296,59 @@ async def _retrieve_for_ask(
             chunk_count=len(candidates),
             top_cosine=top_cosine,
             gate_blocked=gate_blocked if gate_blocked else None,
+            lexical_rescued=rescued if rescued else None,
         )
+
+        def _outcome(ranked: list[RetrievedChunk]) -> RetrieveOutcome:
+            return RetrieveOutcome(
+                chunks=ranked,
+                top_cosine=top_cosine,
+                gate_blocked=gate_blocked,
+                rescued=rescued,
+                retrieval_mode=resolved_mode,
+                auto_routed=auto_routed,
+                rerank_ms=rerank_ms,
+                pool_chunks=list(candidates),
+            )
+
+        # Rank the whole pool before the property filter. Slicing to top_k first
+        # would leave duplicate copies of the best job and drop the other streets.
+        rank_limit = top_k if doc_locked else len(candidates)
+
+        async def _rank() -> list[RetrievedChunk]:
+            return await _rerank_chunks(
+                ask_request.question, candidates, rank_limit, reranker,
+            )
 
         if candidates and reranker is not None and len(candidates) > 1:
             with rag_phase_span("rerank", endpoint=rag_endpoint) as rerank_span:
-                ranked = await _rerank_chunks(
-                    ask_request.question, candidates, top_k, reranker,
-                )
+                t_rerank = time.perf_counter()
+                ranked = await _rank()
+                rerank_ms = (time.perf_counter() - t_rerank) * 1000.0
                 if rerank_span is not None:
                     rerank_span.set_attribute("rag.chunk_count", len(ranked))
-                return ranked
-        return await _rerank_chunks(ask_request.question, candidates, top_k, reranker)
+        else:
+            ranked = await _rank()
+
+        addresses: dict[str, str | None] = {}
+        need_addresses = bool(ranked) and (not doc_locked or bool(exclude_ids))
+        if conn is not None and (need_addresses or exclude_ids):
+            lookup_ids = list(dict.fromkeys([*exclude_ids, *[c.doc_id for c in ranked]]))
+            if lookup_ids:
+                addresses = await asyncio.to_thread(
+                    get_document_addresses, conn, lookup_ids,
+                )
+        if exclude_ids and ranked:
+            titles: dict[str, str | None] = {}
+            if conn is not None:
+                fields = await asyncio.to_thread(
+                    get_document_source_fields, conn, exclude_ids,
+                )
+                titles = {doc_id: row[0] for doc_id, row in fields.items()}
+            ranked = drop_excluded_properties(ranked, addresses, exclude_ids, titles)
+        if not doc_locked:
+            ranked = keep_best_passage_per_property(ranked, addresses, top_k)
+        return _outcome(ranked)
 
 
 def _sources_payload_for_sse(top_chunks: list[RetrievedChunk]) -> list[dict]:
@@ -1138,26 +1362,38 @@ def _sources_payload_for_sse(top_chunks: list[RetrievedChunk]) -> list[dict]:
         )
         payload.append(
             {
+                "doc_id": c.doc_id or "",
                 "filename": c.document_title or c.doc_id or "document",
                 "source_url": c.source_url or "",
                 "source_type": kind,
                 "page": 0,
                 "section": c.section_label or c.chunk_id or "",
+                "report_type": c.report_type or "",
             }
         )
     return payload
 
 
+def _request_corpus(request: Request) -> str:
+    return "demo" if getattr(request.state, "db_tenant", "prod") == "demo" else "live"
+
+
 def _sse_sources_event(
     top_chunks: list[RetrievedChunk],
     retrieval_debug: RetrievalDebug | None = None,
+    ask_run: AskRunSummary | None = None,
+    corpus: str | None = None,
 ) -> str:
     payload: dict = {
         "sources": _sources_payload_for_sse(top_chunks),
         "chunks_used": len(top_chunks),
     }
+    if corpus:
+        payload["corpus"] = corpus
     if retrieval_debug is not None:
         payload["retrieval_debug"] = retrieval_debug.model_dump()
+    if ask_run is not None:
+        payload["ask_run"] = ask_run.model_dump(mode="json", exclude_none=True)
     return f"event: sources\ndata: {json.dumps(payload)}\n\n"
 
 
@@ -1177,6 +1413,7 @@ async def _run_ask_rag_with_corrective(
     rag_endpoint: str,
     reranker,
     rate_limiter,
+    ask_run: AskRunBuilder | None = None,
 ) -> AskResponse:
     """Retrieve → generate; on soft refuse, rewrite query once and try again.
 
@@ -1185,58 +1422,98 @@ async def _run_ask_rag_with_corrective(
     Embed + retrieve use a normalized topic string so instructional fluff does not
     dilute cosine below the relevance gate.
     """
+    t0 = time.perf_counter()
+    builder = ask_run or AskRunBuilder(endpoint=rag_endpoint, route="rag")
+    builder.endpoint = rag_endpoint
+    builder.route = "rag"
+    builder.question = ask_request.question
+    builder.embed_model = embedder.model
+
     original_question = ask_request.question
-    retrieval_q = normalize_retrieval_query(original_question)
+    retrieval_q = normalize_retrieval_query(
+        retrieval_text_for_follow_up(original_question, ask_request.follow_up)
+    )
+    builder.normalized_query = retrieval_q
     retrieval_request = ask_request.model_copy(update={"question": retrieval_q})
     logger.info("ask: embedding query (1 text)")
     t_embed = time.perf_counter()
     with rag_phase_span("embed", endpoint=rag_endpoint):
         query_vectors = await embedder.embed_many([retrieval_q])
-    record_rag_phase_seconds("embed", rag_endpoint, time.perf_counter() - t_embed)
+    embed_elapsed = time.perf_counter() - t_embed
+    builder.embed_ms = (builder.embed_ms or 0.0) + embed_elapsed * 1000.0
+    record_rag_phase_seconds("embed", rag_endpoint, embed_elapsed)
     query_vec = query_vectors[0]
 
     t_retrieve = time.perf_counter()
-    top_chunks = await _retrieve_for_ask(
+    outcome = await _retrieve_for_ask(
         conn, retrieval_request, query_vec, embedder.model, rag_endpoint, reranker,
     )
-    record_rag_phase_seconds("retrieve", rag_endpoint, time.perf_counter() - t_retrieve)
+    retrieve_elapsed = time.perf_counter() - t_retrieve
+    builder.apply_retrieve(outcome, elapsed_ms=retrieve_elapsed * 1000.0)
+    record_rag_phase_seconds("retrieve", rag_endpoint, retrieve_elapsed)
+    top_chunks = outcome.chunks
 
-    prompt = _ask_prompt_from_chunks(original_question, top_chunks)
+    prompt = _ask_prompt_from_chunks(
+        original_question, top_chunks, ask_request.follow_up,
+    )
     if prompt is None:
         record_no_context_response(rag_endpoint)
         set_refused_attribute(trace.get_current_span(), True)
+        builder.answer = "I don't have relevant context to answer that question."
+        builder.decision = "hard_refuse"
+        builder.prompt_text = None
+        summary = finalize_ask_run(builder, t0=t0, now=time.perf_counter())
         return AskResponse(
-            answer="I don't have relevant context to answer that question.",
+            answer=builder.answer,
             top_chunks=[],
+            ask_run=summary,
         )
 
+    builder.prompt_text = prompt
     await rate_limiter.acquire()
     t_llm = time.perf_counter()
     with rag_phase_span("llm", endpoint=rag_endpoint):
         answer = await llm_client.answer_with_context(prompt)
-    record_rag_phase_seconds("llm", rag_endpoint, time.perf_counter() - t_llm)
+    llm_elapsed = time.perf_counter() - t_llm
+    builder.llm_ms = (builder.llm_ms or 0.0) + llm_elapsed * 1000.0
+    record_rag_phase_seconds("llm", rag_endpoint, llm_elapsed)
 
     if not is_soft_refuse(answer):
-        return AskResponse(answer=answer, top_chunks=top_chunks)
+        builder.answer = answer
+        builder.decision = "answer"
+        summary = finalize_ask_run(builder, t0=t0, now=time.perf_counter())
+        return AskResponse(answer=answer, top_chunks=top_chunks, ask_run=summary)
 
     rewritten = rewrite_query_for_retry(original_question)
     if not rewritten:
-        return AskResponse(answer=answer, top_chunks=top_chunks)
+        builder.answer = answer
+        builder.decision = "soft_refuse"
+        summary = finalize_ask_run(builder, t0=t0, now=time.perf_counter())
+        return AskResponse(answer=answer, top_chunks=top_chunks, ask_run=summary)
 
     logger.info("ask: soft refuse — rewrite-once retry")
     _note_rewrite_once(original_question, rewritten)
+    builder.rewrite_retried = True
+    builder.rewritten_query = rewritten
     retry_q = normalize_retrieval_query(rewritten)
     retry_request = ask_request.model_copy(update={"question": retry_q})
     t_embed = time.perf_counter()
     with rag_phase_span("embed", endpoint=rag_endpoint):
         retry_vectors = await embedder.embed_many([retry_q])
-    record_rag_phase_seconds("embed", rag_endpoint, time.perf_counter() - t_embed)
+    embed_elapsed = time.perf_counter() - t_embed
+    builder.embed_ms = (builder.embed_ms or 0.0) + embed_elapsed * 1000.0
+    record_rag_phase_seconds("embed", rag_endpoint, embed_elapsed)
     t_retrieve = time.perf_counter()
-    retry_chunks = await _retrieve_for_ask(
+    retry_outcome = await _retrieve_for_ask(
         conn, retry_request, retry_vectors[0], embedder.model, rag_endpoint, reranker,
     )
-    record_rag_phase_seconds("retrieve", rag_endpoint, time.perf_counter() - t_retrieve)
-    retry_prompt = _ask_prompt_from_chunks(original_question, retry_chunks)
+    retrieve_elapsed = time.perf_counter() - t_retrieve
+    builder.apply_retrieve(retry_outcome, elapsed_ms=retrieve_elapsed * 1000.0)
+    record_rag_phase_seconds("retrieve", rag_endpoint, retrieve_elapsed)
+    retry_chunks = retry_outcome.chunks
+    retry_prompt = _ask_prompt_from_chunks(
+        original_question, retry_chunks, ask_request.follow_up,
+    )
     debug = RetrievalDebug(
         retried=True,
         original_query=original_question,
@@ -1244,14 +1521,35 @@ async def _run_ask_rag_with_corrective(
     )
     if retry_prompt is None:
         # Keep first soft refuse; still surface that we retried retrieval.
-        return AskResponse(answer=answer, top_chunks=top_chunks, retrieval_debug=debug)
+        builder.answer = answer
+        builder.chunks = top_chunks
+        builder.decision = "soft_refuse"
+        summary = finalize_ask_run(builder, t0=t0, now=time.perf_counter())
+        return AskResponse(
+            answer=answer,
+            top_chunks=top_chunks,
+            retrieval_debug=debug,
+            ask_run=summary,
+        )
 
+    builder.prompt_text = retry_prompt
     await rate_limiter.acquire()
     t_llm = time.perf_counter()
     with rag_phase_span("llm", endpoint=rag_endpoint):
         answer = await llm_client.answer_with_context(retry_prompt)
-    record_rag_phase_seconds("llm", rag_endpoint, time.perf_counter() - t_llm)
-    return AskResponse(answer=answer, top_chunks=retry_chunks, retrieval_debug=debug)
+    llm_elapsed = time.perf_counter() - t_llm
+    builder.llm_ms = (builder.llm_ms or 0.0) + llm_elapsed * 1000.0
+    record_rag_phase_seconds("llm", rag_endpoint, llm_elapsed)
+    builder.answer = answer
+    builder.chunks = retry_chunks
+    builder.decision = "soft_refuse" if is_soft_refuse(answer) else "answer"
+    summary = finalize_ask_run(builder, t0=t0, now=time.perf_counter())
+    return AskResponse(
+        answer=answer,
+        top_chunks=retry_chunks,
+        retrieval_debug=debug,
+        ask_run=summary,
+    )
 
 
 @app.post("/ask", response_model=AskResponse)
@@ -1260,10 +1558,11 @@ async def ask(
     ask_request: AskRequest,
     user_id: str = Depends(get_ask_user),
 ):
-    if is_demo_mode():
+    if is_demo_only_service() or user_id == DEMO_GUEST_USER_ID:
         await acquire_demo_ask_quota(request, user_id)
 
     rag_endpoint = "sync"
+    ask_run = AskRunBuilder(endpoint=rag_endpoint, user_id=user_id)
 
     async def do_ask(conn):
         rate_limiter = request.app.state.rate_limiter
@@ -1273,8 +1572,9 @@ async def ask(
             ask_request.claim_context,
         )
         set_route_attribute(trace.get_current_span(), route)
+        ask_run.route = route
         if route == "nearby_storm":
-            return await _nearby_storm_ask(conn, ask_request)
+            return await _nearby_storm_ask(conn, ask_request, ask_run=ask_run)
 
         return await _run_ask_rag_with_corrective(
             conn,
@@ -1283,9 +1583,11 @@ async def ask(
             rag_endpoint=rag_endpoint,
             reranker=request.app.state.reranker,
             rate_limiter=rate_limiter,
+            ask_run=ask_run,
         )
 
-    return await with_db_conn_retry(request, do_ask)
+    with ask_debug_scope(request_wants_ask_debug(request)):
+        return await with_db_conn_retry(request, do_ask)
 
 
 @app.post("/ask/stream")
@@ -1299,10 +1601,12 @@ async def ask_stream(
     Corrective rewrite-once buffers the first LLM call; the client still receives
     sources (final chunks + optional retrieval_debug) then answer tokens.
     """
-    if is_demo_mode():
+    if is_demo_only_service() or user_id == DEMO_GUEST_USER_ID:
         await acquire_demo_ask_quota(request, user_id)
 
     rag_endpoint = "stream"
+    ask_run = AskRunBuilder(endpoint=rag_endpoint, user_id=user_id)
+    debug = request_wants_ask_debug(request)
 
     async def do_prepare(conn):
         route = resolve_ask_route(
@@ -1311,7 +1615,10 @@ async def ask_stream(
             ask_request.claim_context,
         )
         set_route_attribute(trace.get_current_span(), route)
+        ask_run.route = route
         if route == "nearby_storm":
+            t0 = time.perf_counter()
+            ask_run.question = ask_request.question
             answer, top_chunks = await retrieve_nearby_storm_chunks(conn, ask_request)
             if answer is None:
                 answer = (
@@ -1319,7 +1626,11 @@ async def ask_stream(
                     "Provide claim_context with storm_id and an address or coordinates."
                 )
                 top_chunks = []
-            return ("nearby", answer, top_chunks, None)
+            ask_run.chunks = top_chunks
+            ask_run.answer = answer
+            ask_run.decision = "nearby_storm"
+            summary = finalize_ask_run(ask_run, t0=t0, now=time.perf_counter())
+            return ("nearby", answer, top_chunks, None, summary)
 
         result = await _run_ask_rag_with_corrective(
             conn,
@@ -1328,28 +1639,81 @@ async def ask_stream(
             rag_endpoint=rag_endpoint,
             reranker=request.app.state.reranker,
             rate_limiter=request.app.state.rate_limiter,
+            ask_run=ask_run,
         )
-        return ("rag", result.answer, result.top_chunks, result.retrieval_debug)
+        return ("rag", result.answer, result.top_chunks, result.retrieval_debug, result.ask_run)
 
     async def event_iter():
-        try:
-            prepared = await with_db_conn_retry(request, do_prepare)
-        except Exception:
-            record_stream_retrieval_failed()
-            yield f"event: error\ndata: {json.dumps({'detail': 'retrieval_failed'})}\n\n"
-            return
+        with ask_debug_scope(debug):
+            try:
+                prepared = await with_db_conn_retry(request, do_prepare)
+            except Exception as exc:
+                record_stream_retrieval_failed()
+                ask_run.decision = "error"
+                ask_run.error_type = type(exc).__name__
+                ask_run.error_message = str(exc)[:300]
+                ask_run.question = ask_request.question
+                summary = emit_ask_run(ask_run)
+                err_payload = {
+                    "detail": "retrieval_failed",
+                    "ask_run": summary.model_dump(mode="json", exclude_none=True),
+                }
+                yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"
+                return
 
-        kind, answer, top_chunks, retrieval_debug = prepared
-        if kind == "nearby" and not top_chunks:
-            record_no_context_response(rag_endpoint)
-        if kind == "rag" and not top_chunks:
-            record_no_context_response(rag_endpoint)
-            set_refused_attribute(trace.get_current_span(), True)
+            kind, answer, top_chunks, retrieval_debug, ask_run_summary = prepared
+            if kind == "nearby" and not top_chunks:
+                record_no_context_response(rag_endpoint)
+            if kind == "rag" and not top_chunks:
+                record_no_context_response(rag_endpoint)
+                set_refused_attribute(trace.get_current_span(), True)
 
-        yield _sse_sources_event(top_chunks, retrieval_debug)
-        yield f"event: token\ndata: {json.dumps({'token': answer})}\n\n"
+            yield _sse_sources_event(
+                top_chunks,
+                retrieval_debug,
+                ask_run_summary,
+                corpus=_request_corpus(request),
+            )
+            yield f"event: token\ndata: {json.dumps({'token': answer})}\n\n"
 
     return StreamingResponse(event_iter(), media_type="text/event-stream")
+
+
+def _require_ask_run_buffer() -> None:
+    if not ASK_RUN_BUFFER_ENABLED:
+        raise HTTPException(status_code=404, detail="Ask-run buffer disabled")
+
+
+@app.get("/debug/ask-runs")
+async def debug_list_ask_runs(limit: int = 20):
+    """Newest-first ring-buffer index (local diagnosis). 404 when buffer disabled."""
+    _require_ask_run_buffer()
+    cap = max(1, min(limit, 200))
+    items = list_ask_run_traces(limit=cap)
+    return {
+        "count": len(items),
+        "runs": [
+            {
+                "ask_run_id": r.get("ask_run_id"),
+                "trace_id": r.get("trace_id"),
+                "decision": (r.get("ask_run") or {}).get("decision"),
+                "question_preview": r.get("question_preview"),
+                "endpoint": (r.get("ask_run") or {}).get("endpoint"),
+                "route": (r.get("ask_run") or {}).get("route"),
+            }
+            for r in items
+        ],
+    }
+
+
+@app.get("/debug/ask-runs/{ask_run_id}")
+async def debug_get_ask_run(ask_run_id: str):
+    """Full buffered ask-run trace by id. 404 when missing or buffer disabled."""
+    _require_ask_run_buffer()
+    record = get_ask_run_trace(ask_run_id)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Ask run not found in buffer")
+    return record
 
 
 @app.get("/documents", response_model=DocumentsListResponse)
@@ -1374,12 +1738,134 @@ def get_documents(
                     source_filename=r[8],
                     embedding_model=r[9],
                     chunking_config=r[10],
+                    report_type=r[11],
                 )
                 for r in rows
             ]
         )
 
     return with_db_conn_retry_sync(request, do_list)
+
+
+@app.get("/documents/{doc_id}/file")
+async def download_document_file(
+    doc_id: str,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
+):
+    """Download the original Drive file for an indexed document."""
+
+    def lookup(conn):
+        fields = get_document_file_fields(conn, [doc_id])
+        return fields.get(doc_id)
+
+    meta = with_db_conn_retry_sync(request, lookup)
+    if not meta:
+        raise HTTPException(status_code=404, detail="Document not found")
+    title, source, _source_url, source_filename = meta
+    if not is_drive_backed_source(source):
+        raise HTTPException(
+            status_code=404,
+            detail="Original file is not available for download",
+        )
+    preferred = source_filename or title
+    try:
+        mime, filename, export_pdf = await asyncio.to_thread(
+            describe_drive_source, doc_id, preferred
+        )
+    except DriveFileTooLargeError as e:
+        raise HTTPException(status_code=413, detail=str(e)) from e
+    except DriveClientError as e:
+        raise HTTPException(status_code=503, detail=str(e) or "Download failed") from e
+    download_name = safe_download_filename(filename or preferred)
+    return StreamingResponse(
+        iterate_in_threadpool(
+            iter_drive_source_chunks(doc_id, export_pdf=export_pdf)
+        ),
+        media_type=mime or "application/octet-stream",
+        headers={"Content-Disposition": content_disposition(download_name)},
+    )
+
+
+@app.post("/documents/download-zip")
+async def download_documents_zip(
+    body: DocumentZipRequest,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
+):
+    """Zip original Drive files for the given document ids."""
+    doc_ids = list(dict.fromkeys(d.strip() for d in body.doc_ids if d and d.strip()))
+    if not doc_ids:
+        raise HTTPException(status_code=400, detail="No document ids provided")
+    if len(doc_ids) > MAX_ZIP_DOCS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Too many documents (max {MAX_ZIP_DOCS})",
+        )
+
+    def lookup(conn):
+        return get_document_file_fields(conn, doc_ids)
+
+    meta_by_id = with_db_conn_retry_sync(request, lookup)
+    drive_ids: list[str] = []
+    for did in doc_ids:
+        meta = meta_by_id.get(did) if meta_by_id else None
+        if not meta:
+            continue
+        _title, source, _source_url, _source_filename = meta
+        if is_drive_backed_source(source):
+            drive_ids.append(did)
+
+    size_failures: dict[str, str] = {}
+    if drive_ids:
+        try:
+            sizes = await asyncio.to_thread(lookup_drive_file_sizes, drive_ids)
+        except DriveClientError as e:
+            raise HTTPException(status_code=503, detail=str(e) or "Download failed") from e
+        for did in drive_ids:
+            if did not in sizes:
+                size_failures[did] = "Could not read file size"
+        budget_error = zip_budget_error([sizes[did] for did in drive_ids if did in sizes])
+        if budget_error:
+            raise HTTPException(status_code=413, detail=budget_error)
+
+    files: list[tuple[str, bytes]] = []
+    failures: list[str] = []
+    for did in doc_ids:
+        meta = meta_by_id.get(did) if meta_by_id else None
+        if not meta:
+            failures.append(f"{did}: Document not found")
+            continue
+        title, source, _source_url, source_filename = meta
+        label = source_filename or title or did
+        if not is_drive_backed_source(source):
+            failures.append(f"{label}: Original file is not available for download")
+            continue
+        if did in size_failures:
+            failures.append(f"{label}: {size_failures[did]}")
+            continue
+        try:
+            data, _mime, filename = await asyncio.to_thread(
+                fetch_drive_source, did, source_filename or title
+            )
+        except DriveClientError as e:
+            failures.append(f"{label}: {e}")
+            continue
+        files.append((filename or label, data))
+
+    if not files and failures:
+        raise HTTPException(status_code=503, detail="Could not download any selected files")
+    if not files:
+        raise HTTPException(status_code=404, detail="No files to download")
+
+    zip_bytes = pack_sources_zip(files, failures)
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": content_disposition("sources.zip")},
+    )
 
 
 @app.post("/documents/{doc_id}/reindex", response_model=IngestResponse)
@@ -1417,6 +1903,30 @@ async def reindex_document_endpoint(
         return result
 
     return await with_db_conn_retry(request, do_reindex)
+
+
+@app.patch("/documents/{doc_id}/report-type")
+def update_document_report_type_route(
+    doc_id: str,
+    body: DocumentReportTypeUpdate,
+    request: Request,
+    user_id: str = Depends(get_current_user),
+    _demo: None = Depends(block_in_demo),
+):
+    """Pin a document's report type. Reindex will not overwrite a manual value."""
+
+    def do_update(conn):
+        if not doc_exist(conn, doc_id):
+            raise HTTPException(status_code=404, detail="Document not found")
+        update_document_report_type(conn, doc_id, body.report_type, "manual")
+        conn.commit()
+        return {
+            "doc_id": doc_id,
+            "report_type": body.report_type,
+            "report_type_source": "manual",
+        }
+
+    return with_db_conn_retry_sync(request, do_update)
 
 
 @app.delete("/documents/{doc_id}")
@@ -1628,8 +2138,7 @@ async def auth_google_callback(
 
 from app.report_writer.router import router as report_writer_router
 
-if not is_demo_mode():
-    app.include_router(report_writer_router)
+app.include_router(report_writer_router)
 
 
 # Mount static frontend last so API routes take precedence.
